@@ -73,6 +73,12 @@ AUTO_RESEARCH_SYSTEM_PROMPT = '''
 - tool_write_section(section_plan, evidence)：写单个论文小节（带篇幅要求）。
 - tool_write_thesis_chapter(plan, evidence, references)：学位论文分章写作。
 - tool_merge_drafts(draft_files)：合并多份章节草稿为终稿。
+- tool_gen_plan(paper)：根据论文生成复现计划（code 复现第一步）。
+- tool_gen_file_list(paper, plan)：根据论文与计划生成文件列表及接口设计。
+- tool_gen_tasks(paper, plan, flist)：根据论文、计划与文件列表生成实现任务。
+- tool_gen_config(paper, plan, flist, tasks)：生成 config.yaml 配置内容。
+- tool_gen_logic_analysis(paper, plan, flist, tasks, config, fname, fdesc)：为单个文件生成逻辑分析。
+- tool_gen_code(paper, plan, flist, tasks, done_file_list, todo_file_name, logic_analysis)：按逻辑分析生成单个文件源码。
 - tool_finish：完成整个流程后调用。
 
 【流水线状态机】

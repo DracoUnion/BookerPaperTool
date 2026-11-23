@@ -1,4 +1,5 @@
 import json
+import json_repair
 import logging
 import os
 import io
@@ -32,6 +33,10 @@ from .auto_research_pmt import (
     GENERATE_MODEL_CODE_PROMPT_PMT, AI_FIGURE_PROMPT_PMT, FORMAT_TEX_VENUE_PROMPT_PMT,
     GENERATE_EXPERIMENT_CODE_PROMPT_PMT, VERIFY_RESULT_CONSISTENCY_PROMPT_PMT,
 )
+from .code_pmt import (
+    PLAN_PMT, FLIST_PMT, TASKS_PMT, CFG_PMT, ANLS_PMT, CODE_PMT,
+)
+from .code_models import FListResult, TasksResult
 
 logger = logging.getLogger(__name__)
 
@@ -1224,6 +1229,85 @@ class AutoResearchTools(ToolsMixin):
         return self._call_llm(FORMAT_TEX_VENUE_PROMPT_PMT, VenueTeX,
                               markdown=markdown, venue=venue)
 
+    # ── E. 论文复现代码生成（源自 code 子命令 code_agent） ───
+
+    def _call_code_llm(
+        self, pmt: str, out_model: Type[BaseModel],
+        cache_prefix: str, parse_output: Callable,
+        **kw) -> BaseModel:
+        """调用 code 系列提示词生成结果，带文件缓存与 AI 标记。
+
+        与 _call_llm 的区别：code 提示词用 render_prompt 渲染（正则替换，
+        兼容提示词内字面花括号），不注入 _JSON_OUT。
+        """
+        user = render_prompt(pmt, **kw)
+        cache_fname = self._cache_fname(cache_prefix, user)
+        r = read_yaml_model(cache_fname, out_model)
+        if r:
+            return r
+        res = self.llm.call_llm_retry(
+            user, self.model,
+            retry=self.retry, temp=self.temperature,
+            max_tokens=self.max_tokens,
+            parse_output=parse_output)
+        write_yaml_model(cache_fname, res)
+        return res
+
+    def tool_gen_plan(self, paper: str) -> CodePlan:
+        """根据论文生成复现计划（code 子命令第一步）。"""
+        return self._call_code_llm(
+            PLAN_PMT, CodePlan, 'code_plan',
+            lambda s: CodePlan(plan=s.strip()),
+            paper=paper)
+
+    def tool_gen_file_list(self, paper: str, plan: str) -> FListResult:
+        """根据论文和计划生成项目文件列表及接口设计。"""
+        return self._call_code_llm(
+            FLIST_PMT, FListResult, 'code_flist',
+            lambda s: FListResult(**json_repair.loads(ext_code_block(s))),
+            paper=paper, plan=plan)
+
+    def tool_gen_tasks(self, paper: str, plan: str, flist: str) -> TasksResult:
+        """根据论文、计划和文件列表生成实现任务。"""
+        return self._call_code_llm(
+            TASKS_PMT, TasksResult, 'code_tasks',
+            lambda s: TasksResult(**json_repair.loads(ext_code_block(s))),
+            paper=paper, plan=plan, flist=flist)
+
+    def tool_gen_config(self, paper: str, plan: str, flist: str,
+                        tasks: str) -> CodeConfig:
+        """根据规划、文件列表和任务生成配置文件（config.yaml）内容。"""
+        return self._call_code_llm(
+            CFG_PMT, CodeConfig, 'code_config',
+            lambda s: CodeConfig(
+                config=re.search(r'```\w*([\s\S]+?)```', s).group(1)),
+            paper=paper, plan=plan, flist=flist, tasks=tasks)
+
+    def tool_gen_logic_analysis(
+        self, paper: str, plan: str, flist: str, tasks: str,
+        config: str, fname: str, fdesc: str,
+    ) -> CodeAnalysis:
+        """为单个待实现文件生成逻辑分析。"""
+        return self._call_code_llm(
+            ANLS_PMT, CodeAnalysis, 'code_anls',
+            lambda s: CodeAnalysis(analysis=s.strip()),
+            paper=paper, plan=plan, flist=flist, tasks=tasks,
+            config=config, fname=fname, fdesc=fdesc)
+
+    def tool_gen_code(
+        self, paper: str, plan: str, flist: str, tasks: str,
+        done_file_list: str, todo_file_name: str, logic_analysis: str,
+    ) -> CodeGen:
+        """根据单个文件的逻辑分析生成源码。"""
+        return self._call_code_llm(
+            CODE_PMT, CodeGen, 'code_gen',
+            lambda s: CodeGen(
+                code=re.search(r'```\w*([\s\S]+?)```', s).group(1)),
+            paper=paper, plan=plan, flist=flist, tasks=tasks,
+            done_file_lst=done_file_list,
+            todo_file_name=todo_file_name,
+            logic_analysis=logic_analysis)
+
     # ── 工具参数 Schema ─────────────────────────────────────────
 
     _TOOL_PARAMS: Dict[str, Dict[str, Any]] = {
@@ -1515,5 +1599,50 @@ class AutoResearchTools(ToolsMixin):
             required=['markdown'],
             markdown=base_schema('string', 'Markdown 论文'),
             venue=base_schema('string', 'ieee/nature/cncore/thesis'),
+        ),
+
+        # ── E. 论文复现代码生成（源自 code 子命令） ───────────────
+        "tool_gen_plan": params_schema(
+            required=['paper'],
+            paper=base_schema('string', '论文全文文本'),
+        ),
+        "tool_gen_file_list": params_schema(
+            required=['paper', 'plan'],
+            paper=base_schema('string', '论文全文文本'),
+            plan=base_schema('string', '复现计划文本'),
+        ),
+        "tool_gen_tasks": params_schema(
+            required=['paper', 'plan', 'flist'],
+            paper=base_schema('string', '论文全文文本'),
+            plan=base_schema('string', '复现计划文本'),
+            flist=base_schema('string', '文件列表 JSON（FListResult 序列化）'),
+        ),
+        "tool_gen_config": params_schema(
+            required=['paper', 'plan', 'flist', 'tasks'],
+            paper=base_schema('string', '论文全文文本'),
+            plan=base_schema('string', '复现计划文本'),
+            flist=base_schema('string', '文件列表 JSON'),
+            tasks=base_schema('string', '任务列表 JSON（TasksResult 序列化）'),
+        ),
+        "tool_gen_logic_analysis": params_schema(
+            required=['paper', 'plan', 'flist', 'tasks', 'config', 'fname', 'fdesc'],
+            paper=base_schema('string', '论文全文文本'),
+            plan=base_schema('string', '复现计划文本'),
+            flist=base_schema('string', '文件列表 JSON'),
+            tasks=base_schema('string', '任务列表 JSON'),
+            config=base_schema('string', 'config.yaml 配置内容'),
+            fname=base_schema('string', '待分析文件名'),
+            fdesc=base_schema('string', '待分析文件职责描述'),
+        ),
+        "tool_gen_code": params_schema(
+            required=['paper', 'plan', 'flist', 'tasks', 'done_file_list',
+                      'todo_file_name', 'logic_analysis'],
+            paper=base_schema('string', '论文全文文本'),
+            plan=base_schema('string', '复现计划文本'),
+            flist=base_schema('string', '文件列表 JSON'),
+            tasks=base_schema('string', '任务列表 JSON'),
+            done_file_list=base_schema('string', '已完成文件列表（逗号分隔）'),
+            todo_file_name=base_schema('string', '本次要生成的文件名'),
+            logic_analysis=base_schema('string', '该文件的逻辑分析文本'),
         ),
     }

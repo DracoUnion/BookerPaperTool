@@ -599,3 +599,29 @@ class VenueTeX(BaseModel):
     body: str = Field('', description="正文 LaTeX")
     notes: List[str] = Field(default_factory=list, description="说明/待办")
     ai_generated: bool = Field(True, description="是否 AI 生成")
+
+
+# ── E. 论文复现代码生成（源自 code 子命令 code_agent） ────────
+
+class CodePlan(BaseModel):
+    """论文复现计划"""
+    plan: str = Field(..., description="详细的复现计划文本")
+    ai_generated: bool = Field(True, description="是否 AI 生成")
+
+
+class CodeConfig(BaseModel):
+    """项目配置（config.yaml 内容）"""
+    config: str = Field(..., description="config.yaml 源码")
+    ai_generated: bool = Field(True, description="是否 AI 生成")
+
+
+class CodeAnalysis(BaseModel):
+    """单个待实现文件的逻辑分析"""
+    analysis: str = Field(..., description="逻辑分析文本")
+    ai_generated: bool = Field(True, description="是否 AI 生成")
+
+
+class CodeGen(BaseModel):
+    """生成的源码"""
+    code: str = Field(..., description="Python 源码")
+    ai_generated: bool = Field(True, description="是否 AI 生成")
