@@ -38,6 +38,14 @@ class CitationGraphResult(BaseModel):
     papers: List[Citation] = Field(default_factory=list, description="关联论文列表")
 
 
+class ArxivContent(BaseModel):
+    """arXiv 论文全文（经 reader / arXiv 官方页面抓取为文本）"""
+    url: str = Field(..., description="请求的 arXiv URL")
+    source: str = Field('', description="内容来源：r.jina.ai / arxiv.org/html / arxiv.org/abs")
+    content: str = Field('', description="论文正文/摘要文本")
+    chars: int = Field(0, description="文本字符数")
+
+
 # ── 知识检索模型 ──────────────────────────────
 
 

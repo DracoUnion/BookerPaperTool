@@ -46,7 +46,11 @@ AUTO_RESEARCH_SYSTEM_PROMPT = '''
 - tool_list_workspace / tool_read_workspace_text / tool_read_workspace_json /
   tool_read_workspace_yaml / tool_write_workspace_text / tool_write_workspace_json /
   tool_write_workspace_yaml / tool_print：读写项目工作区（pj_dir）。
-- tool_search_arxiv(query, max_results, categories)：检索 arXiv 真实论文元数据。
+- tool_arxiv_search(query, max_results)：检索 arXiv（按最新提交排序），返回
+  标题/摘要/作者/年份/分类/链接（整合自 arxiv-server 的 search 工具）。
+- tool_arxiv_get(url)：获取 arXiv 论文全文/正文（经 r.jina.ai reader，不可达时
+  回退 arXiv 官方 HTML/摘要页；整合自 arxiv-server 的 get 工具），用于精读
+  方法与实验细节。
 - tool_search_semantic_scholar(query, limit)：检索 Semantic Scholar 真实论文。
 - tool_get_citation_graph(paper_id, direction, limit)：查一篇论文的施引/被引。
 - tool_retrieve_knowledge(query, top_k)：检索工作区内已保存的知识片段。
@@ -99,7 +103,8 @@ PROJECT_INIT -> LITERATURE -> GAP -> HYPOTHESIS -> EXPERIMENT_PLAN -> APPROVAL
 【每轮决策规则】
 1. 读取当前 pipeline_state、用户输入、上一轮 tool 结果。
 2. 判断当前 stage 和门禁是否满足。
-3. 若缺信息：调用检索类工具（tool_search_arxiv 等）。
+3. 若缺信息：调用检索类工具（tool_arxiv_search / tool_search_semantic_scholar 检索；
+   需要精读某篇论文正文时用 tool_arxiv_get）。
 4. 若缺执行：调用沙箱/实验类工具（tool_run_in_sandbox、tool_git_commit、
    tool_log_mlflow）。
 5. 若缺审批：调用 tool_request_user_approval。

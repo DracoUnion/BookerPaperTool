@@ -4,6 +4,7 @@ import logging
 import os
 import io
 import csv
+import datetime
 import re
 import sys
 import subprocess
@@ -133,60 +134,125 @@ class AutoResearchTools(ToolsMixin):
 
     # ── 1. 文献检索（真实 API，带缓存） ──────────────────────────
 
-    def tool_search_arxiv(self, query: str, max_results: int = 10,
-                          categories: Optional[List[str]] = None) -> PaperSearchResult:
-        """检索 arXiv（真实 API），返回论文元数据。不得编造引用。"""
-        cache_fname = self._cache_fname(
-            'arxiv', query, max_results, categories)
+    def tool_arxiv_search(self, query: str, max_results: int = 10) -> PaperSearchResult:
+        """检索 arXiv（整合自 arxiv-server 的 search 工具），按最新提交日期排序，
+        返回论文标题/摘要/作者/年份/分类/链接。不得编造引用。
+
+        为兼顾“最新优先”与稳定性：检索限定在最近 36 个月的 submittedDate 窗口内
+        （窗口内按提交日期倒序），避免全库日期排序过慢；遇 429 限流时优雅降级为
+        空结果并告警（快速重试无法缓解限流冷却）。"""
+        cache_fname = self._cache_fname('arxiv_search', query, max_results)
         r = read_yaml_model(cache_fname, PaperSearchResult)
         if r:
             return r
-        max_results = max(1, min(int(max_results or 10), 50))
-        if categories:
-            cat_terms = ' OR ALL:'.join(
-                f'cat:{c}' for c in categories
-            )
-            search_query = f'(all:"{query}") AND ALL:{cat_terms}'
-        else:
-            search_query = f'all:"{query}"'
+        max_results = max(1, min(int(max_results or 10), 100))
         from urllib.parse import quote
+        end = datetime.date.today()
+        start = end.replace(year=end.year - 3)
+        window = f'{start:%Y%m%d}0000 TO {end:%Y%m%d}2359'
+        search_query = f'all:{query} AND submittedDate:[{window}]'
         url = ('http://export.arxiv.org/api/query?'
                f'search_query={quote(search_query)}'
-               f'&max_results={max_results}&sortBy=relevance')
+               f'&start=0&max_results={max_results}'
+               '&sortBy=submittedDate&sortOrder=descending')
         papers: List[Citation] = []
         try:
-            resp = request_retry('GET', url, timeout=30)
-            root = ET.fromstring(resp.text)
-            for entry in root.findall('a:entry', _ARXIV_NS):
-                eid = entry.findtext('a:id', default='', namespaces=_ARXIV_NS)
-                aid = eid.split('/abs/')[-1]
-                title = ' '.join(
-                    entry.findtext('a:title', default='', namespaces=_ARXIV_NS)
-                        .split())
-                abstract = ' '.join(
-                    entry.findtext('a:summary', default='', namespaces=_ARXIV_NS)
-                        .split())
-                published = entry.findtext('a:published', default='',
-                                           namespaces=_ARXIV_NS)
-                year = int(published[:4]) if published and published[:4].isdigit() else None
-                authors = [
-                    a.findtext('a:name', default='', namespaces=_ARXIV_NS)
-                    for a in entry.findall('a:author', _ARXIV_NS)
-                ]
-                cats = [
-                    c.attrib.get('term', '')
-                    for c in entry.findall('a:category', _ARXIV_NS)
-                ]
-                papers.append(Citation(
-                    source_id=aid, title=title, authors=authors, year=year,
-                    venue='arXiv', url=f'https://arxiv.org/abs/{aid}',
-                    abstract=abstract, categories=cats, verified=True,
-                ))
+            resp = request_retry('GET', url, retry=3, timeout=60)
+            if resp.status_code == 429:
+                logger.warning('arXiv 检索限流(429)；已返回空结果，请稍后重试。')
+            elif resp.status_code == 200:
+                root = ET.fromstring(resp.text)
+                for entry in root.findall('a:entry', _ARXIV_NS):
+                    eid = entry.findtext('a:id', default='', namespaces=_ARXIV_NS)
+                    aid = eid.split('/abs/')[-1]
+                    title = ' '.join(
+                        entry.findtext('a:title', default='',
+                                       namespaces=_ARXIV_NS).split())
+                    abstract = ' '.join(
+                        entry.findtext('a:summary', default='',
+                                       namespaces=_ARXIV_NS).split())
+                    published = entry.findtext('a:published', default='',
+                                               namespaces=_ARXIV_NS)
+                    year = int(published[:4]) \
+                        if published and published[:4].isdigit() else None
+                    authors = [
+                        a.findtext('a:name', default='', namespaces=_ARXIV_NS)
+                        for a in entry.findall('a:author', _ARXIV_NS)
+                    ]
+                    cats = [
+                        c.attrib.get('term', '')
+                        for c in entry.findall('a:category', _ARXIV_NS)
+                    ]
+                    papers.append(Citation(
+                        source_id=aid, title=title, authors=authors, year=year,
+                        venue='arXiv', url=f'https://arxiv.org/abs/{aid}',
+                        abstract=abstract, categories=cats, verified=True,
+                    ))
+            else:
+                logger.warning('arXiv 检索返回 %s', resp.status_code)
         except Exception as ex:
-            logger.warning('arXiv 检索失败：%s', ex)
+            logger.warning('arXiv 检索(arxiv-server) 失败：%s', ex)
         result = PaperSearchResult(query=query, papers=papers)
         write_yaml_model(cache_fname, result)
         return result
+
+    def tool_arxiv_get(self, url: str) -> ArxivContent:
+        """获取 arXiv 论文全文（整合自 arxiv-server 的 get 工具，经 r.jina.ai reader
+        抓取为 Markdown 文本）。url 可为完整 abs 链接（https://arxiv.org/abs/...）
+        或纯 arXiv ID（如 2301.03762），用于精读论文正文、方法与实验细节。"""
+        normalized = (url or '').strip()
+        if normalized and not normalized.lower().startswith('http'):
+            normalized = f'https://arxiv.org/abs/{normalized}'
+        cache_fname = self._cache_fname('arxiv_get', normalized)
+        r = read_yaml_model(cache_fname, ArxivContent)
+        if r:
+            return r
+        m = re.search(r'arxiv\.org/(?:abs|html|pdf)/([A-Za-z0-9.\-/]+)', normalized)
+        aid = m.group(1) if m else normalized
+        content, source = '', ''
+        # 1) 首选 r.jina.ai reader（arxiv-server get 的原始方式，转 Markdown 全文）
+        if normalized:
+            try:
+                resp = request_retry('GET', 'https://r.jina.ai/' + normalized,
+                                     retry=1, timeout=45)
+                if resp.status_code == 200 and (resp.text or '').strip():
+                    content, source = (resp.text or '').strip(), 'r.jina.ai'
+                else:
+                    logger.warning('arXiv 全文(r.jina.ai) 返回 %s，改用 arXiv 官方页面。',
+                                   resp.status_code)
+            except Exception as ex:
+                logger.warning('arXiv 全文(r.jina.ai) 获取失败：%s，改用 arXiv 官方页面。', ex)
+        # 2) 回退 arXiv 官方 HTML 全文页，再回退 abs 摘要页（可达性通常优于第三方 reader）
+        if not content and aid:
+            for u, tag in ((f'https://arxiv.org/html/{aid}', 'arxiv.org/html'),
+                          (f'https://arxiv.org/abs/{aid}', 'arxiv.org/abs')):
+                try:
+                    resp = request_retry('GET', u, retry=2, timeout=30)
+                    if resp.status_code == 200:
+                        content = self._strip_html(resp.text)
+                        if content:
+                            source = tag
+                            break
+                except Exception as ex:
+                    logger.warning('arXiv 全文(%s) 获取失败：%s', tag, ex)
+        result = ArxivContent(url=normalized, source=source,
+                              content=content, chars=len(content))
+        write_yaml_model(cache_fname, result)
+        return result
+
+    @staticmethod
+    def _strip_html(html: str) -> str:
+        """极简单的 HTML→纯文本：去 script/style/head 与标签、还原常见实体、折叠空白。"""
+        text = re.sub(r'(?is)<(script|style|head)[^>]*>.*?</\1>', '', html or '')
+        text = re.sub(r'(?is)<br\s*/?>', '\n', text)
+        text = re.sub(r'(?is)</(p|div|li|h[1-6]|tr|pre|blockquote|figcaption)>', '\n', text)
+        text = re.sub(r'(?is)<[^>]+>', '', text)
+        for ent, rep in (('&amp;', '&'), ('&lt;', '<'), ('&gt;', '>'),
+                         ('&quot;', '"'), ('&#39;', "'"), ('&nbsp;', ' ')):
+            text = text.replace(ent, rep)
+        text = re.sub(r'[ \t]+', ' ', text)
+        text = re.sub(r'\n\s*\n+', '\n\n', text)
+        return text.strip()
 
     def _s2_headers(self) -> Dict[str, str]:
         """可选 Semantic Scholar API key（环境变量 S2_API_KEY），提高限流额度。"""
@@ -1022,7 +1088,7 @@ class AutoResearchTools(ToolsMixin):
             if k and k not in seen:
                 seen.add(k)
                 papers.append(cit)
-        ar = self.tool_search_arxiv(topic, max_results, [])
+        ar = self.tool_arxiv_search(topic, max_results)
         for p in ar.papers:
             _add(p)
         try:
@@ -1313,11 +1379,14 @@ class AutoResearchTools(ToolsMixin):
     _TOOL_PARAMS: Dict[str, Dict[str, Any]] = {
         **ToolsMixin._TOOL_PARAMS,
         # 文献检索
-        "tool_search_arxiv": params_schema(
+        "tool_arxiv_search": params_schema(
             required=['query'],
             query=base_schema('string', '检索词'),
-            max_results=base_schema('integer', '最大返回数 1~50，默认 10'),
-            categories=str_list_schema('arXiv 分类过滤，如 cs.CL'),
+            max_results=base_schema('integer', '最大返回数 1~100，默认 10（按最新提交排序）'),
+        ),
+        "tool_arxiv_get": params_schema(
+            required=['url'],
+            url=base_schema('string', 'arXiv 论文的 abs 链接或 arXiv ID（如 2301.03762）'),
         ),
         "tool_search_semantic_scholar": params_schema(
             required=['query'],
