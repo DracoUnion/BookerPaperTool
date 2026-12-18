@@ -149,11 +149,30 @@ class TextbookAgent(ToolsMixin):
         if r: return r
         prompt = render_prompt(
             PAPER_CLUSTER_PMT,
-            paper_briefs=json_dump_model(paper_briefs)
+            paper_briefs=json_dump_model(paper_briefs),
+            limit=str(self.args.part_limit),
         )
-        r = self._json(
+        r: List[PartClus] = self._json(
             List[PartClus], prompt, self.model, self.args
         )
+        # 去除空的部分
+        r = [pt for pt in r if pt.papers]
+        # 保证每个部分的论文数不超过限制
+        new_r: List[PartClus] = []
+        for pt in r:
+            if len(pt.papers) > self.args.part_limit:
+                pt_papers = set(pt.papers)
+                pt_briefs = {
+                    n:v for n, v in paper_briefs.items()
+                    if n in pt_papers
+                }
+                new_r += self.cluster_papers(pt_briefs)
+            else:
+                new_r.append(pt)
+        r = new_r
+        # 重新编号
+        for i, pt in enumerate(r):
+            pt.no = i + 1
         write_yaml_model(cache_fname, r)
         return r
 
