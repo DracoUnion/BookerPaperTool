@@ -75,6 +75,21 @@ class TextbookMixin:
             prob += '以下论文未出现在任何章中：\n' + '\n'.join(missing) + '\n'
         if unknown:
             prob += '以下论文不存在：\n' + '\n'.join(unknown) + '\n'
+        # 结构约束：章数与素材量匹配（无空章、无跨章重复）
+        seen: Dict[str, int] = {}
+        for ch in chs:
+            for p in ch.papers:
+                seen[p] = seen.get(p, 0) + 1
+            if not ch.papers:
+                prob += f'第 {ch.no} 章「{ch.title}」没有任何素材，需删除或并入相邻章\n'
+        dups = sorted(p for p, n in seen.items() if n > 1)
+        if dups:
+            prob += '以下素材跨章重复（同一素材只应归属一章）：\n' + '\n'.join(dups) + '\n'
+        if len(chs) > len(paper_ids):
+            prob += (
+                f'章数（{len(chs)}）超过素材数（{len(paper_ids)}），'
+                '素材少于 5 篇时章数不得超过素材数，请合并相近章\n'
+            )
         return prob
 
     @staticmethod

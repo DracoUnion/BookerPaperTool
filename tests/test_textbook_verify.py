@@ -291,6 +291,31 @@ class TestVerifyClaimsPipeline(unittest.TestCase):
             TextbookAgent._json = orig_json
 
 
+class TestChapterClusterCheck(unittest.TestCase):
+    @staticmethod
+    def _chs(*specs):
+        from BookerPaperTool.textbook_models import ChapterClus
+        return [ChapterClus(no=i + 1, title=f"ch{i+1}", desc="d", papers=list(p))
+                for i, p in enumerate(specs)]
+
+    def test_clean_passes(self):
+        chs = self._chs(["A", "B"], ["C"])
+        self.assertEqual(TextbookOrchestrator._chs_check_problem(chs, ["A", "B", "C"]), "")
+
+    def test_empty_chapter_flagged(self):
+        chs = self._chs(["A"], [])
+        self.assertIn("没有任何素材", TextbookOrchestrator._chs_check_problem(chs, ["A"]))
+
+    def test_cross_chapter_duplicate_flagged(self):
+        chs = self._chs(["A", "B"], ["A"])
+        self.assertIn("跨章重复", TextbookOrchestrator._chs_check_problem(chs, ["A", "B"]))
+
+    def test_more_chapters_than_papers_flagged(self):
+        chs = self._chs(["A"], ["B"], [])
+        prob = TextbookOrchestrator._chs_check_problem(chs, ["A", "B"])
+        self.assertIn("章数", prob)
+
+
 class TestRunWiring(unittest.TestCase):
     def test_step_order(self):
         base = tempfile.mkdtemp()
