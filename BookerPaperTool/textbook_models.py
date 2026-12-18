@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional, Union
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class _Base(BaseModel):
@@ -32,16 +32,55 @@ class MethodCard(_Base):
     excerpt: List[str] = Field(..., description='支撑该方法定义的原文摘录列表')
 
 
-class TheoremCard(_Base):
+# 可检验 claim 的验证状态取值（findings / theorems / 大纲 src / 细纲 source 共用）
+VerifyStatus = Literal[
+    'unverified', 'partially_reproduced', 'reproduced',
+    'refuted', 'boundary_only'
+]
+
+
+class _VerifiedCard(_Base):
+    """可检验 claim（findings / theorems）共有的验证字段。
+
+    默认值规则：LLM 未显式输出 `verification_status` 时回落为 `unverified`；
+    `evidence` 为空时 `confidence` 一律回落为 `low`（不允许“无证据但 high”）。
+    """
+    claim: str = Field('', description='可检验的核心主张，独立于 desc')
+    evidence: str = Field('', description='支撑该 claim 的具体数据/图表/实验')
+    conditions: str = Field('', description='适用条件：数据集、模型规模、评测协议等')
+    failure_modes: str = Field('', description='已知失效场景或作者承认的局限')
+    verification_status: VerifyStatus = Field('unverified', description='验证状态')
+    confidence: Literal['high', 'medium', 'low'] = Field('low', description='置信度（无证据时强制 low）')
+    independent_replication: str = Field('', description='独立复现来源ID，没有则空')
+    contradicts: List[str] = Field(default_factory=list, description='与哪些已有条目冲突（条目 name 列表）')
+
+    @model_validator(mode='after')
+    def _enforce_confidence_rule(self):
+        # 无证据时不允许把置信度维持在 high/medium，统一回落 low。
+        if not self.evidence:
+            self.confidence = 'low'
+        return self
+
+
+class TheoremCard(_VerifiedCard):
     name: str = Field(..., description='定理名称')
     desc: str = Field(..., description='定理陈述')
     excerpt: List[str] = Field(..., description='支撑该定理的原文摘录列表')
 
 
-class FindingCard(_Base):
+class FindingCard(_VerifiedCard):
     name: str = Field(..., description='发现/结论名称')
     desc: str = Field(..., description='发现/结论描述')
     excerpt: List[str] = Field(..., description='支撑该发现的原文摘录列表')
+
+
+class NegativeKnowledge(_Base):
+    """负面知识：被证伪或仅条件成立的 claim（不静默丢弃）。"""
+    claim: str = Field(..., description='被证伪或仅条件成立的主张')
+    status: Literal['refuted', 'boundary_only'] = Field(..., description='负面知识状态')
+    evidence: str = Field(..., description='反例/消融/复现失败的具体依据')
+    source_paper: str = Field('', description='来源论文标识')
+    page: str = Field('', description='出处范围')
 
 
 class PaperConcepts(_Base):
@@ -52,6 +91,14 @@ class PaperConcepts(_Base):
     methods: List[MethodCard] = Field(..., description='方法卡片列表')
     theorems: List[TheoremCard] = Field(..., description='定理卡片列表')
     findings: List[FindingCard] = Field(..., description='发现/结论卡片列表')
+    negative_knowledge: List[NegativeKnowledge] = Field(default_factory=list, description='负面知识（已证伪/边界条件）列表')
+
+
+class VerifyResult(_Base):
+    """跨论文 claim 比对验证结果。"""
+    verified: List[PaperConcepts] = Field(default_factory=list, description='升级/维持后的概念卡片列表')
+    negative_knowledge: List[NegativeKnowledge] = Field(default_factory=list, description='汇总的负面知识')
+    unresolved: List[Dict[str, Any]] = Field(default_factory=list, description='无法裁决的条目列表')
 
 
 # ============================================================
@@ -72,6 +119,8 @@ class ChapterClus(PartClus): pass
 
 class OutlineSrc(_Base):
     paper: str = Field(..., description='知识点来源的论文标识')
+    role: str = Field('', description='该来源的角色：origin/improve/critique/apply')
+    verification_status: VerifyStatus = Field('unverified', description='来源 claim 的验证状态')
 
 
 class OutlineNode(_Base):
@@ -99,6 +148,7 @@ class OutlineParts(_Base):
 class DetailSource(_Base):
     paper: str = Field(..., description='来源论文标识')
     role: str = Field(..., description='该来源在知识单元中的作用')
+    verification_status: VerifyStatus = Field('unverified', description='来源 claim 的验证状态（从大纲对应 src 继承）')
 
 
 class ConceptUnit(_Base):
@@ -139,6 +189,10 @@ class CitationAudit(_Base):
     citation_stats: List[Dict[str, Any]] = Field(..., description='引用统计条目列表')
     unsupported_claims: List[Dict[str, Any]] = Field(..., description='无支撑观点的列表')
     missing_concepts: List[Dict[str, Any]] = Field(..., description='缺失概念列表')
+    unverified_as_fact: List[Dict[str, Any]] = Field(default_factory=list, description='被当成定论的 unverified claim 列表')
+    refuted_as_positive: List[Dict[str, Any]] = Field(default_factory=list, description='被写成正面结论的 refuted/boundary_only claim 列表')
+    unresolved_conflicts: List[Dict[str, Any]] = Field(default_factory=list, description='未能裁决的多源矛盾列表')
+    missing_negative_knowledge: List[Dict[str, Any]] = Field(default_factory=list, description='遗漏的负面知识/边界条件列表')
 
 
 class PaperMeta(_Base):

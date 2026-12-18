@@ -135,6 +135,24 @@ class TextbookAgent(ToolsMixin):
         write_yaml_model(cache_fname, r)
         return r
 
+    def verify_claims(self, concepts: List[PaperConcepts]) -> Tuple[List[PaperConcepts], List[NegativeKnowledge]]:
+        """对概念卡片做跨论文比对验证，返回升级后的卡片与负面知识汇总。
+
+        对每条 claim 做冲突检测、证据充分性检查与复现状态维持，
+        把"已证伪 / 仅条件成立"的 claim 剥离到负面知识，不静默丢弃。
+        """
+        cache_fname = path.join(
+            self.asset_dir,
+            'verify_' + gen_objs_md5(concepts) + '.yaml',
+        )
+        r = read_yaml_model(cache_fname, VerifyResult)
+        if r:
+            return r.verified, r.negative_knowledge
+        prompt = render_prompt(CLAIM_VERIFY_PMT, concepts=json_dump_model(concepts))
+        r: VerifyResult = self._json(VerifyResult, prompt, self.model, self.args)
+        write_yaml_model(cache_fname, r)
+        return r.verified, r.negative_knowledge
+
     # ============================================================
     # 二、论文聚类
     # ============================================================

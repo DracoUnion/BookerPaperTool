@@ -87,6 +87,13 @@ class TextbookMixin:
         prob = ''
         if missing:
             prob += '以下论文/概念卡片未纳入大纲：\n' + '\n'.join(missing) + '\n'
+        # 验证一致性：仅 unverified 来源需 [待验证]；状态不一致需 [存在矛盾]
+        for n in outline.nodes:
+            statuses = {src.verification_status for src in n.src}
+            if statuses == {'unverified'} and '[待验证]' not in n.desc:
+                prob += f'知识点「{n.name}」所有来源均为 unverified，但 desc 缺少 [待验证] 标记\n'
+            if len(statuses) > 1 and '[存在矛盾]' not in n.desc:
+                prob += f'知识点「{n.name}」多个来源 verification_status 不一致（{sorted(statuses)}），但 desc 缺少 [存在矛盾] 标记\n'
         return prob
 
     @staticmethod
@@ -100,6 +107,24 @@ class TextbookMixin:
             prob += '以下论文未在细纲中引用：\n' + '\n'.join(missing) + '\n'
         if unknown:
             prob += '以下论文不存在：\n' + '\n'.join(unknown) + '\n'
+        # 验证状态继承：sources[*].verification_status 应与大纲对应 src 保持一致
+        outline_vs: Dict[str, set] = {}
+        for n in chapter.nodes:
+            for src in n.src:
+                outline_vs.setdefault(src.paper, set()).add(src.verification_status)
+        cond_kw = ('limit', 'condition', 'however', 'fail',
+                   '局限', '边界', '条件', '失效', '限制', '约束')
+        for u in detail.units:
+            for s in u.sources:
+                vs = outline_vs.get(s.paper)
+                if vs and s.verification_status not in vs:
+                    prob += (
+                        f'单元「{u.name}」来源 {s.paper} 的 verification_status='
+                        f'{s.verification_status} 与大纲 src 不一致（可用 {sorted(vs)}），请继承对齐\n'
+                    )
+            joined = ' '.join(u.excerpts).lower()
+            if u.sources and not any(k in joined for k in cond_kw):
+                prob += f'单元「{u.name}」的 excerpts 缺少关于条件/限制的原文摘录（不能只摘正面结论）\n'
         return prob
 
     def _collect_hdls(self, res_callback=None, write_callback=None) -> None:
@@ -116,13 +141,14 @@ class TextbookOrchestrator(TextbookMixin):
     """编排器：按固定顺序驱动论文→教科书的完整生成流程。
 
     步骤：
-      1. step_read_papers     读取论文列表与全文
-      2. step_ext_concepts    概念卡片（并行 + 缓存）
-      3. step_cluster_papers  论文聚类 + 校验
-      4. step_gen_outline     全书大纲 + 校验
-      5. step_gen_details     逐章细纲（并行 + 校验）
-      6. step_gen_bodies      逐章正文（并行 + 校验）
-      7. step_write_book      汇总导出
+      1. step_discover_papers   读取论文列表与全文
+      2. step_ext_concepts      概念卡片（并行 + 缓存）
+      2.5 step_verify_claims    跨论文 claim 比对验证 + 负面知识汇总
+      3. step_cluster_papers    论文聚类 + 校验
+      4. step_gen_outline       全书大纲 + 校验
+      5. step_gen_details       逐章细纲（并行 + 校验）
+      6. step_gen_bodies        逐章正文（并行 + 校验）
+      7. step_write_book        汇总导出
     """
 
     def __init__(self, args):
@@ -169,13 +195,22 @@ class TextbookOrchestrator(TextbookMixin):
     def _tr_ext_concepts(self, i: int, fname: str) -> Tuple[int, PaperConcepts]:
         logger.info(f'[2] 抽取论文 {fname} 的概念卡片')
         text = self.agent.read_paper(fname)
-        cache_fname = path.join(self.asset_dir, 
+        cache_fname = path.join(self.asset_dir,
             'ccpt_' + fname.replace('/', '----') +  '.yaml')
         r = read_yaml_model(cache_fname, PaperConcepts)
         if r is None:
             r = self.agent.ext_concepts(fname, text)
             write_yaml_model(cache_fname, r)
         return i, r
+
+    # ── 2.5 跨论文 claim 验证与负面知识 ────────────────────
+
+    def step_verify_claims(self, concepts: List[PaperConcepts]) -> List[PaperConcepts]:
+        logger.info('[2.5] 验证与比对 claim，汇总负面知识')
+        verified, negative = self.agent.verify_claims(concepts)
+        write_yaml_model(path.join(self.asset_dir, 'negative_knowledge.yaml'), negative)
+        logger.info(f'[2.5] 负面知识 {len(negative)} 条已写入 negative_knowledge.yaml')
+        return verified
 
     # ── 3. 论文聚类 ──────────────────────────────────────────
 
@@ -421,6 +456,21 @@ class TextbookOrchestrator(TextbookMixin):
             lines.append(body)
             lines.append('')
 
+        # 汇总负面知识附录：确保 negative_knowledge.yaml 并入最终交付物
+        negative = read_yaml_model(path.join(self.asset_dir, 'negative_knowledge.yaml'), List[NegativeKnowledge])
+        if negative:
+            lines.append('## 附录：负面知识与边界\n')
+            lines.append('（已证伪或仅条件成立的 claim 汇总，来自跨论文验证步骤）\n')
+            for nk in negative:
+                lines.append(
+                    f'- **{nk.claim}**（{nk.status}'
+                    + (f'，来源 {nk.source_paper}' if nk.source_paper else '')
+                    + (f'，{nk.page}' if nk.page else '')
+                    + (f'：{nk.evidence}' if nk.evidence else '')
+                    + '）'
+                )
+            lines.append('')
+
         full_md = '\n'.join(lines)
         out_fname = path.join(self.pj_dir, '教科书.md')
         write_text(out_fname, full_md)
@@ -437,6 +487,7 @@ class TextbookOrchestrator(TextbookMixin):
 
         paper_briefs = self.step_discover_papers()
         concept_cards = self.step_ext_concepts(paper_briefs)
+        concept_cards = self.step_verify_claims(concept_cards)
         parts = self.step_cluster_papers(paper_briefs)
         chs = self.step_cluster_papers_chs(parts, paper_briefs)
         outline_chs = self.step_gen_outline(chs, concept_cards)

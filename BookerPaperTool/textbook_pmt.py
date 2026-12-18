@@ -79,8 +79,10 @@ CONCEPT_EXT_PMT = '''
 3.  将这些元素分类，准备进入下一步的详细解析。
 4.  不要统计领域内的常识性概念（如"梯度下降""Transformer"），只专注该素材的原创贡献；但若素材本身就是对该常识的首次提出或重大改进，则应提取并标注 `is_original: true`。
 5.  对于 `methods[*].name` 属性，可以用 `__overview__` 表示素材的整体方法论。
-6.  对于 `findings[*]` 中的结论，务必区分"原文宣称的结论"与"素材数据支撑的发现"，在 `desc` 中用 `[claim]` 和 `[evidence]` 前缀区分。
+6.  对于 `findings[*]` 和 `theorems[*]`，把"原文宣称的结论"与"素材数据支撑的发现"拆成独立结构化字段（`claim` / `evidence` / `conditions` / `failure_modes`），不要再在 `desc` 里用 `[claim]` / `[evidence]` 前缀混写；`desc` 只保留一句话概述。
 7.  JSON 格式输出，注意输出包含在三个反引号（```）中。
+8.  对每个 `findings[*]` 和 `theorems[*]`，必须填写 `claim`、`evidence`、`conditions`、`failure_modes`、`verification_status`、`confidence`。没有代码链接或独立复现证据的，`verification_status` 一律填 `unverified`，`confidence` 一律填 `low`，不得写成 `reproduced`。
+9.  如果素材中有作者明确承认的局限、消融失败或反例，将其写入 `negative_knowledge` 数组，`status` 填 `boundary_only` 或 `refuted`；没有则为空数组。
 
 ## 格式
 
@@ -117,7 +119,15 @@ CONCEPT_EXT_PMT = '''
     "theorems": [
         {
             "name": "Theorem1",
-            "desc": "该核心主张 ...",
+            "desc": "该核心主张 ...（一句话概述）",
+            "claim": "可检验的核心主张（独立于 desc）",
+            "evidence": "支撑该主张的具体数据/图表/实验，如 Theorem 2 的证明与 Table 1",
+            "conditions": "适用条件：数据集 / 模型规模 / 评测协议",
+            "failure_modes": "已知失效场景或作者承认的局限",
+            "verification_status": "unverified",
+            "confidence": "low",
+            "independent_replication": "",
+            "contradicts": [],
             "excerpt": ["核心主张陈述与要点"],
             "page": "9-10"
         },
@@ -126,9 +136,27 @@ CONCEPT_EXT_PMT = '''
     "findings": [
         {
             "name": "Finding1",
-            "desc": "[evidence] 该发现由 Table 3 支撑 ...",
+            "desc": "该发现 ...（一句话概述）",
+            "claim": "该发现的可检验主张",
+            "evidence": "该发现由 Table 3 支撑 ...（具体数字/图表）",
+            "conditions": "在 ImageNet-1K、batch=256 时成立",
+            "failure_modes": "在小数据集上增益消失",
+            "verification_status": "unverified",
+            "confidence": "low",
+            "independent_replication": "",
+            "contradicts": [],
             "excerpt": ["案例设置与结果原文"],
             "page": "11-12"
+        },
+        { ... }
+    ],
+    "negative_knowledge": [
+        {
+            "claim": "被证伪或仅条件成立的主张",
+            "status": "boundary_only",
+            "evidence": "反例 / 消融失败 / 复现失败的具体依据",
+            "source_paper": "P001",
+            "page": "14-15"
         },
         { ... }
     ]
@@ -141,6 +169,82 @@ CONCEPT_EXT_PMT = '''
 
 ```
 {paper}
+```
+'''
+
+########################################################
+
+CLAIM_VERIFY_PMT = '''
+你是一位严谨的证据审计专家。你的工作是跨论文比对一批概念卡片中的可检验 claim（`findings[*]` 与 `theorems[*]`），把"可验证的 claim"作为一等公民处理，输出升级/维持后的卡片、汇总的负面知识，以及无法裁决的条目。
+
+## 任务
+
+对给定的一批论文概念卡片（JSON），逐条 claim 做三件事：
+
+1.  **冲突检测**：检查某条 claim 是否与同批其他论文的 claim 冲突；若冲突，在被冲突方的 `contradicts` 中写入对方条目名（`{paper}:{name}` 形式），并在 `desc` 末尾简述冲突点。
+2.  **证据充分性**：检查 `evidence` 是否充分。只有摘要级宣称、没有具体数字 / 图表 / 消融的，`verification_status` 降级为 `unverified`、`confidence` 降为 `low`；`evidence` 为空的一律视为 `unverified`。
+3.  **复现维持**：只有存在明确的独立复现证据或代码链接时，才可把 `verification_status` 维持 / 升为 `reproduced` 或 `partially_reproduced`，并填写 `independent_replication`。
+
+## 要求
+
+-  `verified` 中每个条目是升级/维持后的完整 `PaperConcepts`，字段结构与输入一致；未变更的字段原样保留。
+-  把"已证伪 / 仅条件成立"的 claim 从正面结论剥离，归入 `negative_knowledge` 数组（`status` 取 `refuted` 或 `boundary_only`），不得静默丢弃。
+-  无法裁决的冲突（双方证据都不充分或互相对立）写入 `unresolved`，不要强行定论。
+-  严格 JSON 输出，包含在三个反引号（```）中。
+
+## 输出格式
+
+```
+{
+    "verified": [
+        {
+            "paper": "P001.pdf",
+            "desc": "该素材提出 ...",
+            "concepts": [ { ... } ],
+            "methods": [ { ... } ],
+            "theorems": [ { ... } ],
+            "findings": [
+                {
+                    "name": "Finding1",
+                    "desc": "该发现 ...（冲突时末尾加：与 P003:Finding2 冲突）",
+                    "claim": "可检验主张",
+                    "evidence": "具体数字/图表",
+                    "conditions": "适用条件",
+                    "failure_modes": "失效场景",
+                    "verification_status": "unverified",
+                    "confidence": "low",
+                    "independent_replication": "",
+                    "contradicts": ["P003:Finding2"],
+                    "excerpt": ["原文"],
+                    "page": "11-12"
+                }
+            ],
+            "negative_knowledge": [ { ... } ]
+        }
+    ],
+    "negative_knowledge": [
+        {
+            "claim": "被证伪 / 仅条件成立的主张",
+            "status": "boundary_only",
+            "evidence": "反例 / 消融失败依据",
+            "source_paper": "P003.pdf",
+            "page": "14-15"
+        }
+    ],
+    "unresolved": [
+        {
+            "claim": "无法裁决的冲突主张",
+            "papers": ["P001.pdf", "P003.pdf"],
+            "reason": "双方证据均不充分 / 互相对立"
+        }
+    ]
+}
+```
+
+## 概念卡片
+
+```
+{concepts}
 ```
 '''
 
@@ -315,6 +419,7 @@ OUTLINE_PMT = '''
     +   评估与基准 —— 如何证明“它真的变强了”
 2.  知识点必须明确标注其“教学角色”，取值范围为：`motivation`（动机）、`definition`（定义）、`method`（方法）、`proof`（证明）、`experiment`（案例）、`limitation`（局限）、`extension`（扩展）。
 3.  同一知识点若由多篇素材共同支撑，需列出全部来源。
+3a. 每个 `src` 必须包含 `role`（取值 `origin`/`improve`/`critique`/`apply`）和 `verification_status`（取值 `unverified`/`partially_reproduced`/`reproduced`/`refuted`/`boundary_only`）。如果某知识点的所有 `src` 都是 `unverified`，在 `desc` 末尾追加 `[待验证]`；如果存在 `verification_status` 不一致的多个 `src`，在 `desc` 末尾追加 `[存在矛盾]`，不得静默合并。
 4.  JSON 格式输出，注意输出包含在三个反引号（```）中。
 
 ## 格式
@@ -328,20 +433,21 @@ OUTLINE_PMT = '''
         {
             "no": 1,
             "name": "什么是注意力",
-            "desc": "用"聚光灯"类比理解：模型在每一步只把资源分配给最相关的信息",
+            "desc": "用"聚光灯"类比理解：模型在每一步只把资源分配给最相关的信息 [待验证]",
             "role": "motivation",
             "src": [
-                {"paper": "P001.pdf", "page": "3-5"},
-                {"paper": "P004.pdf", "page": "2-3"}
+                {"paper": "P001.pdf", "page": "3-5", "role": "origin", "verification_status": "unverified"},
+                {"paper": "P004.pdf", "page": "2-3", "role": "improve", "verification_status": "unverified"}
             ]
         },
         {
             "no": 2,
             "name": "缩放点积注意力的形式化",
-            "desc": "从内积相似度到 Softmax 归一化，逐步推导出标准形式",
+            "desc": "从内积相似度到 Softmax 归一化，逐步推导出标准形式 [存在矛盾]",
             "role": "definition",
             "src": [
-                {"paper": "P001.pdf", "page": "5-7"}
+                {"paper": "P001.pdf", "page": "5-7", "role": "origin", "verification_status": "reproduced"},
+                {"paper": "P007.pdf", "page": "4-5", "role": "critique", "verification_status": "refuted"}
             ]
         },
         { ... }
@@ -423,6 +529,8 @@ CONCEPT_ANLS_DETAIL_PMT = '''
 1.  细纲包含若干个概念解析单元（`unit`），由大纲的知识点（`nodes`）拆分而成，每个单元只包含要点（`points`，以列表格式呈现）、素材溯源（`sources`）和原始摘录（`excerpts`）。
 2.  每个 `sources[*]` 需包含：`paper`（素材ID）、`page`（出处范围）、`role`（该素材在该知识点中扮演的角色：`origin`/`improve`/`critique`/`apply`）。
 3.  对于 `points` 字段，必须以"为什么需要这个概念？"开头，然后依次是"核心定义""关键性质""典型例子""边界条件"。每一点尽量使用通俗语言。
+3a. `points` 中的"边界条件"部分必须拆为三项："适用条件""失败场景""反例（如有）"，每项至少一行。
+3b. `sources[*]` 必须包含 `verification_status`（取值 `unverified`/`partially_reproduced`/`reproduced`/`refuted`/`boundary_only`），值从大纲对应 `src` 继承；`excerpts` 必须至少包含一条关于条件/限制的原文摘录，不能只摘正面结论。
 4.  单元名称采取两段式结构，注重类比，例如：
     +   注意力机制 —— 让模型学会"看哪里"
     +   位置编码 —— 给序列注入"时间感"
@@ -450,24 +558,29 @@ CONCEPT_ANLS_DETAIL_PMT = '''
                 "**典型例子**",
                 "- 机器翻译中的源-目标对齐可视化",
                 "**边界条件**",
-                "- 当 d 很大时，点积方差增大导致 softmax 梯度消失",
+                "- 适用条件：序列长度 n 与维度 d 的取值范围",
+                "- 失败场景：当 d 很大时，点积方差增大导致 softmax 梯度消失",
+                "- 反例（如有）：极端长序列下注意力权重趋近均匀，失去选择性",
                 "..."
             ],
             "sources": [
                 {
                     "paper": "P001.pdf",
                     "page": "5-7",
-                    "role": "origin"
+                    "role": "origin",
+                    "verification_status": "unverified"
                 },
                 {
                     "paper": "P004",
                     "page": "2-3",
-                    "role": "improve"
+                    "role": "improve",
+                    "verification_status": "partially_reproduced"
                 }
             ],
             "excerpts": [
                 "原文段落，用于后续正文写作时来源",
                 "关键公式 LaTeX",
+                "作者承认的局限原文（关于条件/限制，不能只摘正面结论）",
                 "..."
             ]
         },
@@ -743,6 +856,12 @@ BODY_PMT = '''
         B --> D[P009 线性注意力]
     ```
 -   小结首先包含一段话概述，将细纲中的 `summary` 扩写而成，然后包含一个表格总结，直接照搬 `summary`，然后包含一段话的下一章预告。
+-   **验证状态写作规则（三层）**：
+    -   `reproduced` / `partially_reproduced`：可写成正文定论，标注来源与状态。
+    -   `unverified`：只能写成"有工作声称……，尚待独立验证"，并在句尾标注 `[待验证]`。
+    -   `refuted` / `boundary_only`：写成反例、限制或边界条件，**不得写成正面结论**。
+    -   多源对照的"共识 / 分歧"之后，必须增加"**裁决**"小节：说明哪个来源更可信、依据是什么（复现状态 / 独立证据 / 评审意见）；无法裁决的标注 `[待裁决]`。
+    -   正文中必须包含"**负面知识与边界**"小节，汇总本章涉及的已证伪 claim、已知失败场景和常见误解；素材中没有负面知识的，也要写"本章未发现明确的证伪或边界条件"。
 -   **严禁编造**：所有技术论断必须有 `sources` 或 `excerpts` 支撑。若素材不足，明确标注 `[需要补充文献]`。
 
 ## 模板
@@ -942,6 +1061,14 @@ BODY_CHK_PMT = '''
 -   表格前是否有一句话介绍？
 -   是否有设计取舍分析？
 -   是否出现了 `[需要补充文献]` 标记？如果有，请逐条列出并建议补充方向。
+-   验证一致性检查项：
+    -   是否把 `unverified` 的 claim 写成了定论？（应标注 `[待验证]`）
+    -   是否把 `refuted` / `boundary_only` 的 claim 写成了正面结论？
+    -   多源矛盾是否给出了"裁决"或 `[待裁决]` 标记？
+    -   是否遗漏了素材中的 `conditions` / `failure_modes` / `negative_knowledge`？
+    -   每个公式/方法是否写了适用条件和失败场景？
+    -   练习中是否至少有一个"找反例 / 判断边界"的题？
+    -   是否包含"负面知识与边界"小节？
 
 ## 格式
 
@@ -1198,7 +1325,11 @@ CITATION_AUDIT_PMT = '''
 1.  统计每篇素材被来源的次数与位置。
 2.  标注是否存在"声称来自素材但素材中找不到"的论断。
 3.  标注是否存在"素材中有但全书未涉及"的重要概念。
-4.  JSON 格式输出，包含在三个反引号（```）中。
+4.  标注是否存在"把 `unverified` 的 claim 写成了定论"（`unverified_as_fact`）。
+5.  标注是否存在"把 `refuted` / `boundary_only` 的 claim 写成了正面结论"（`refuted_as_positive`）。
+6.  标注是否存在"多源矛盾既未裁决也未标注 `[待裁决]`"的条目（`unresolved_conflicts`）。
+7.  标注是否存在"素材中的负面知识 / 边界条件在正文中被遗漏"（`missing_negative_knowledge`）。
+8.  JSON 格式输出，包含在三个反引号（```）中。
 
 ## 格式
 
@@ -1213,6 +1344,18 @@ CITATION_AUDIT_PMT = '''
     ],
     "missing_concepts": [
         {"paper": "P007", "concept": "...", "severity": "high"}
+    ],
+    "unverified_as_fact": [
+        {"location": "ch3.1", "claim": "...", "reason": "unverified 的 claim 被写成了定论，未标注 [待验证]"}
+    ],
+    "refuted_as_positive": [
+        {"location": "ch4.2", "claim": "...", "reason": "refuted/boundary_only 的 claim 被写成正面结论"}
+    ],
+    "unresolved_conflicts": [
+        {"location": "ch5.1", "claim": "...", "reason": "多源矛盾未裁决且未标注 [待裁决]"}
+    ],
+    "missing_negative_knowledge": [
+        {"paper": "P003", "knowledge": "...", "severity": "high", "reason": "素材中的边界条件/反例在正文中遗漏"}
     ]
 }
 ```
