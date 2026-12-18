@@ -22,6 +22,7 @@ from BookerPaperTool.textbook_models import (
     OutlineNode,
     OutlineSrc,
     PaperConcepts,
+    VerifyReconResult,
     VerifyResult,
 )
 from BookerPaperTool.textbook_pmt import (
@@ -29,6 +30,7 @@ from BookerPaperTool.textbook_pmt import (
     BODY_PMT,
     CITATION_AUDIT_PMT,
     CLAIM_VERIFY_PMT,
+    CLAIM_VERIFY_RECON_PMT,
     CONCEPT_ANLS_DETAIL_PMT,
     CONCEPT_EXT_PMT,
     OUTLINE_PMT,
@@ -200,6 +202,11 @@ class TestPromptRendering(unittest.TestCase):
             "BODY_CHK": (BODY_CHK_PMT, dict(detail="D", body="B"), ["{detail}", "{body}"]),
             "CITATION_AUDIT": (CITATION_AUDIT_PMT, dict(book="BK", paper="P"),
                                ["{book}", "{paper}"]),
+            "CLAIM_VERIFY_RECON": (CLAIM_VERIFY_RECON_PMT,
+                                   dict(summaries=json_dump_model([
+                                       {"papers": ["P001"], "claims": [],
+                                        "negative_knowledge": [], "unresolved": []}])),
+                                   ["{summaries}"]),
         }
         for name, (pmt, kw, phs) in rendered.items():
             out = render_prompt(pmt, **kw)
@@ -209,34 +216,44 @@ class TestPromptRendering(unittest.TestCase):
     def test_new_sections_present(self):
         self.assertIn("negative_knowledge", CONCEPT_EXT_PMT)
         self.assertIn("verification_status", OUTLINE_PMT)
-        self.assertIn("负面知识与边界", BODY_PMT)
-        self.assertIn("负面知识与边界", BODY_CHK_PMT)
+        self.assertIn("边界、反例与未解问题", BODY_PMT)
+        self.assertIn("边界、反例与未解问题", BODY_CHK_PMT)
         self.assertIn("unverified_as_fact", CITATION_AUDIT_PMT)
         self.assertIn("refuted_as_positive", CITATION_AUDIT_PMT)
 
 
 class TestVerifyClaimsPipeline(unittest.TestCase):
-    def test_cache_roundtrip(self):
+    def _agent_and_canned(self):
         d = tempfile.mkdtemp()
         agent = TextbookAgent(_llm_args(dir=d))
-        cards = [_card()]
-        canned = VerifyResult(
+        canned_verify = VerifyResult(
             verified=[_card(negative_knowledge=[
-                NegativeKnowledge(claim="x", status="refuted", evidence="反例", source_paper="P001")])],
+                NegativeKnowledge(claim="x", status="refuted", evidence="反例",
+                                  source_paper="P001")])],
             negative_knowledge=[NegativeKnowledge(claim="y", status="boundary_only",
                                                    evidence="消融失败", source_paper="P002")],
             unresolved=[{"claim": "z", "papers": ["P001", "P002"], "reason": "对立"}])
+        canned_recon = VerifyReconResult(
+            cross_contradictions=[{"a": "P001:F1", "b": "P003:F1", "note": "结论互斥"}],
+            negative_knowledge=[],
+            unresolved=[])
+        return agent, canned_verify, canned_recon
+
+    def test_cache_roundtrip(self):
+        agent, canned_verify, _ = self._agent_and_canned()
+        cards = [_card()]
         calls = {"n": 0}
 
         def fake_json(schema, prompt, model, args_):
             calls["n"] += 1
-            return canned
+            return canned_verify
 
-        orig = TextbookAgent._json
+        orig_json = TextbookAgent._json
         TextbookAgent._json = staticmethod(fake_json)
         try:
-            v1, n1 = agent.verify_claims(cards)
+            v1, n1, u1 = agent.verify_claims(cards)
             self.assertEqual(len(n1), 1)
+            self.assertEqual(len(u1), 1)
             self.assertEqual(calls["n"], 1)
             agent.verify_claims(cards)          # 命中缓存，LLM 调用数不变
             self.assertEqual(calls["n"], 1)
@@ -245,7 +262,33 @@ class TestVerifyClaimsPipeline(unittest.TestCase):
             loaded = read_yaml_model(cf, VerifyResult)
             self.assertEqual(loaded.negative_knowledge[0].status, "boundary_only")
         finally:
-            TextbookAgent._json = orig
+            TextbookAgent._json = orig_json
+
+    def test_chunked_verify_with_reconcile(self):
+        agent, canned_verify, canned_recon = self._agent_and_canned()
+        cards = [_card(f"P{i:03d}") for i in range(1, 36)]      # 35 篇
+        calls = {"n": 0}
+
+        def fake_json(schema, prompt, model, args_):
+            calls["n"] += 1
+            return canned_verify if schema is VerifyResult else canned_recon
+
+        orig_json = TextbookAgent._json
+        TextbookAgent._json = staticmethod(fake_json)
+        try:
+            verified, negs, unres = agent.verify_claims(cards, chunk_size=10)
+            # 4 个块（各带缓存）+ 1 次跨块对账
+            self.assertEqual(calls["n"], 5)
+            # _merge_verified 保证覆盖不丢失
+            self.assertEqual(len(verified), 35)
+            # 跨块矛盾双向写回 contradicts
+            self.assertIn("P003:F1", verified[0].findings[0].contradicts)
+            self.assertIn("P001:F1", verified[2].findings[0].contradicts)
+            # 全部命中缓存后再跑，LLM 调用数不变
+            agent.verify_claims(cards, chunk_size=10)
+            self.assertEqual(calls["n"], 5)
+        finally:
+            TextbookAgent._json = orig_json
 
 
 class TestRunWiring(unittest.TestCase):
@@ -255,9 +298,9 @@ class TestRunWiring(unittest.TestCase):
         order = []
         o.step_discover_papers = lambda: order.append("discover") or {"P1": "brief"}
         o.step_ext_concepts = lambda pb: order.append("ext") or [_card()]
-        o.step_verify_claims = lambda cs: order.append("verify") or cs
         o.step_cluster_papers = lambda pb: order.append("cluster") or [
             textbook.PartClus(no=1, title="t", desc="d", papers=["P1"])]
+        o.step_verify_claims = lambda cs, pts: order.append("verify") or cs
         o.step_cluster_papers_chs = lambda pt, pb: order.append("chs") or [
             textbook.ChapterClus(no=1, title="t", desc="d", papers=["P1"])]
         o.step_gen_outline = lambda ch, cs: order.append("outline") or [
@@ -265,8 +308,8 @@ class TestRunWiring(unittest.TestCase):
         o.step_gen_details = lambda ol, cs: order.append("details") or [_detail_dummy()]
         o.step_gen_bodies = lambda ol, dets, cs: order.append("bodies") or ["body"]
         o.run()
-        self.assertEqual(order, ["discover", "ext", "verify", "cluster",
-                                 "chs", "outline", "details", "bodies"])
+        self.assertEqual(order, ["discover", "ext", "cluster", "verify",
+                                  "chs", "outline", "details", "bodies"])
 
     def test_write_book_appends_negative_knowledge(self):
         base = tempfile.mkdtemp()
@@ -280,6 +323,18 @@ class TestRunWiring(unittest.TestCase):
         md = read_text(out)
         self.assertIn("附录：负面知识与边界", md)
         self.assertIn("方法X 失效", md)
+
+    def test_write_book_appends_unresolved(self):
+        base = tempfile.mkdtemp()
+        o = TextbookOrchestrator(_llm_args(dir=base))
+        write_yaml_model(path.join(o.asset_dir, "unresolved_claims.yaml"), [
+            {"claim": "X 与 Y 互斥", "papers": ["P001", "P003"], "reason": "双方证据不足"}])
+        out = o.step_write_book(
+            [OutlineChapter(no=1, name="注意力", desc="章描述", nodes=[])],
+            [_detail_dummy()], ["第一章正文"])
+        md = read_text(out)
+        self.assertIn("附录：待裁决条目", md)
+        self.assertIn("X 与 Y 互斥", md)
 
 
 def _detail_dummy():

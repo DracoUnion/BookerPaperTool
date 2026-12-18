@@ -101,6 +101,16 @@ class VerifyResult(_Base):
     unresolved: List[Dict[str, Any]] = Field(default_factory=list, description='无法裁决的条目列表')
 
 
+class VerifyReconResult(_Base):
+    """跨块矛盾对账结果（分块验证后的合并裁决）。"""
+    cross_contradictions: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description='跨块矛盾对，形如 {"a": "P001:Finding1", "b": "P003:Finding2", "note": "冲突点"}',
+    )
+    negative_knowledge: List[NegativeKnowledge] = Field(default_factory=list, description='跨块层面新汇总的负面知识')
+    unresolved: List[Dict[str, Any]] = Field(default_factory=list, description='无法裁决的跨块冲突')
+
+
 # ============================================================
 # 二、论文聚类
 # ============================================================

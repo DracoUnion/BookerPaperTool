@@ -7,6 +7,7 @@ textbook_agent.py —— 封装 textbook 的独立 LLM 调用。
 import yaml
 import json
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from os import path
 import os
 from typing import *
@@ -20,6 +21,9 @@ from pydantic import parse_obj_as
 
 
 SUPPORTED_PAPER_EXTS = {'md', 'markdown', 'tex', 'txt', 'pdf'}
+
+# 单次 claim 验证批量包含的论文数上限；超过则自动分块并行 + 跨块对账
+VERIFY_CHUNK_SIZE = 15
 
 
 class TextbookAgent(ToolsMixin):
@@ -135,23 +139,139 @@ class TextbookAgent(ToolsMixin):
         write_yaml_model(cache_fname, r)
         return r
 
-    def verify_claims(self, concepts: List[PaperConcepts]) -> Tuple[List[PaperConcepts], List[NegativeKnowledge]]:
-        """对概念卡片做跨论文比对验证，返回升级后的卡片与负面知识汇总。
+    def verify_claims(
+        self,
+        concepts: List[PaperConcepts],
+        chunk_size: int = VERIFY_CHUNK_SIZE,
+    ) -> Tuple[List[PaperConcepts], List[NegativeKnowledge], List[Dict[str, Any]]]:
+        """对概念卡片做跨论文比对验证，返回（升级卡片, 负面知识, 未决项）。
 
-        对每条 claim 做冲突检测、证据充分性检查与复现状态维持，
-        把"已证伪 / 仅条件成立"的 claim 剥离到负面知识，不静默丢弃。
+        对每条 claim 做冲突检测、证据充分性检查与复现状态维持，把"已证伪 /
+        仅条件成立"的 claim 剥离到负面知识，不静默丢弃。
+
+        规模化设计：
+        - 小批量（<= chunk_size）单次调用；
+        - 大批量按输入顺序确定性分块，块并行验证后做跨块对账
+          （只传 claim 摘要的小 prompt），避免全量卡片塞进单次调用。
+        - 块/对账各自独立文件缓存。
         """
+        if len(concepts) <= chunk_size:
+            r = self._verify_batch(concepts)
+            verified = self._merge_verified(concepts, r.verified)
+            return verified, list(r.negative_knowledge), list(r.unresolved)
+
+        chunks = [concepts[i:i + chunk_size] for i in range(0, len(concepts), chunk_size)]
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            batch_results = list(pool.map(self._verify_batch, chunks))
+
+        verified: List[PaperConcepts] = []
+        negs: List[NegativeKnowledge] = []
+        unres: List[Dict[str, Any]] = []
+        for chunk, r in zip(chunks, batch_results):
+            merged = self._merge_verified(chunk, r.verified)
+            verified.extend(merged)
+            negs.extend(r.negative_knowledge)
+            unres.extend(r.unresolved)
+
+        # 跨块对账（仅 claim 摘要，规模可控）
+        recon = self._verify_reconcile(chunks, batch_results)
+        negs.extend(recon.negative_knowledge)
+        unres.extend(recon.unresolved)
+        self._apply_cross_contradictions(verified, recon.cross_contradictions)
+        return verified, negs, unres
+
+    def _verify_batch(self, batch: List[PaperConcepts]) -> VerifyResult:
+        """单批 claim 验证（带文件缓存）。"""
         cache_fname = path.join(
             self.asset_dir,
-            'verify_' + gen_objs_md5(concepts) + '.yaml',
+            'verify_' + gen_objs_md5(batch) + '.yaml',
         )
         r = read_yaml_model(cache_fname, VerifyResult)
         if r:
-            return r.verified, r.negative_knowledge
-        prompt = render_prompt(CLAIM_VERIFY_PMT, concepts=json_dump_model(concepts))
+            return r
+        prompt = render_prompt(CLAIM_VERIFY_PMT, concepts=json_dump_model(batch))
         r: VerifyResult = self._json(VerifyResult, prompt, self.model, self.args)
         write_yaml_model(cache_fname, r)
-        return r.verified, r.negative_knowledge
+        return r
+
+    def _verify_reconcile(
+        self,
+        chunks: List[List[PaperConcepts]],
+        batch_results: List[VerifyResult],
+    ) -> VerifyReconResult:
+        """跨块矛盾检测：只传各块 claim 摘要（小 prompt，带文件缓存）。"""
+        summaries = []
+        for chunk, r in zip(chunks, batch_results):
+            merged = self._merge_verified(chunk, r.verified)
+            claims = []
+            for c in merged:
+                for card in c.findings + c.theorems:
+                    claims.append({
+                        'paper': c.paper,
+                        'name': card.name,
+                        'claim': (card.claim or card.desc)[:100],
+                        'status': card.verification_status,
+                        'contradicts': card.contradicts,
+                    })
+            summaries.append({
+                'papers': [c.paper for c in chunk],
+                'claims': claims,
+                'negative_knowledge': [
+                    {
+                        'claim': nk.claim, 'status': nk.status,
+                        'evidence': nk.evidence,
+                        'source_paper': nk.source_paper, 'page': nk.page,
+                    }
+                    for nk in r.negative_knowledge
+                ],
+                'unresolved': r.unresolved,
+            })
+        cache_fname = path.join(
+            self.asset_dir,
+            'verify_recon_' + gen_objs_md5(summaries) + '.yaml',
+        )
+        r = read_yaml_model(cache_fname, VerifyReconResult)
+        if r:
+            return r
+        prompt = render_prompt(CLAIM_VERIFY_RECON_PMT, summaries=json_dump_model(summaries))
+        r: VerifyReconResult = self._json(VerifyReconResult, prompt, self.model, self.args)
+        write_yaml_model(cache_fname, r)
+        return r
+
+    @staticmethod
+    def _merge_verified(
+        batch: List[PaperConcepts],
+        verified: List[PaperConcepts],
+    ) -> List[PaperConcepts]:
+        """把验证结果对齐回输入批：LLM 遗漏的卡片保持原样，保证覆盖不丢失。
+
+        返回深拷贝，避免下游（如跨块矛盾写回 contradicts）污染输入卡片
+        导致下次运行的分块缓存键漂移。
+        """
+        by_paper = {c.paper: c for c in verified}
+        return [by_paper.get(c.paper, c).model_copy(deep=True) for c in batch]
+
+    @staticmethod
+    def _apply_cross_contradictions(
+        verified: List[PaperConcepts],
+        cross: List[Dict[str, Any]],
+    ) -> None:
+        """把跨块矛盾写回对应卡片的 contradicts（双向）。"""
+        if not cross:
+            return
+        idx = {}
+        for c in verified:
+            for card in c.findings + c.theorems:
+                idx[f'{c.paper}:{card.name}'] = card
+        for entry in cross:
+            a, b = str(entry.get('a', '')), str(entry.get('b', ''))
+            ca, cb = idx.get(a), idx.get(b)
+            if ca is None or cb is None:
+                continue
+            if b not in ca.contradicts:
+                ca.contradicts.append(b)
+            if a not in cb.contradicts:
+                cb.contradicts.append(a)
 
     # ============================================================
     # 二、论文聚类

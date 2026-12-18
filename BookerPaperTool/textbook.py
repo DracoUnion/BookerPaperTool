@@ -25,7 +25,7 @@ import yaml
 from pydantic import BaseModel, parse_obj_as
 
 from .openai import logger as oai_logger
-from .textbook_agent import TextbookAgent
+from .textbook_agent import TextbookAgent, VERIFY_CHUNK_SIZE
 from .textbook_models import *
 from .textbook_pmt import *
 from .util import (
@@ -143,8 +143,8 @@ class TextbookOrchestrator(TextbookMixin):
     步骤：
       1. step_discover_papers   读取论文列表与全文
       2. step_ext_concepts      概念卡片（并行 + 缓存）
-      2.5 step_verify_claims    跨论文 claim 比对验证 + 负面知识汇总
       3. step_cluster_papers    论文聚类 + 校验
+      3.5 step_verify_claims    分 part 的 claim 验证（块内并行 + 跨块对账）+ 负面知识
       4. step_gen_outline       全书大纲 + 校验
       5. step_gen_details       逐章细纲（并行 + 校验）
       6. step_gen_bodies        逐章正文（并行 + 校验）
@@ -203,14 +203,67 @@ class TextbookOrchestrator(TextbookMixin):
             write_yaml_model(cache_fname, r)
         return i, r
 
-    # ── 2.5 跨论文 claim 验证与负面知识 ────────────────────
+    # ── 3.5 分 part 跨论文 claim 验证与负面知识 ────────────
 
-    def step_verify_claims(self, concepts: List[PaperConcepts]) -> List[PaperConcepts]:
-        logger.info('[2.5] 验证与比对 claim，汇总负面知识')
-        verified, negative = self.agent.verify_claims(concepts)
-        write_yaml_model(path.join(self.asset_dir, 'negative_knowledge.yaml'), negative)
-        logger.info(f'[2.5] 负面知识 {len(negative)} 条已写入 negative_knowledge.yaml')
-        return verified
+    def step_verify_claims(
+        self,
+        concepts: List[PaperConcepts],
+        parts: List[PartClus],
+    ) -> List[PaperConcepts]:
+        """按 part 并行做 claim 验证（part 内自动分块 + 跨块对账），汇总负面知识。
+
+        把验证挪到分部聚类之后：冲突检测天然局限在同一 part 内，
+        prompt 更小、语义更准，且各 part 之间可并行，避免全量卡片单次调用。
+        """
+        logger.info(f'[3.5] 分 part 验证与比对 claim，汇总负面知识（{len(parts)} 个 part 并行）')
+        chunk_size = getattr(self.args, 'verify_chunk', VERIFY_CHUNK_SIZE)
+        results: List[Tuple[List[PaperConcepts], List[NegativeKnowledge], List[Dict[str, Any]]]] = [None] * len(parts)
+
+        def res_callback(res):
+            no, v, n, u = res
+            results[no] = (v, n, u)
+
+        for i, pt in enumerate(parts):
+            h = self.pool.submit(self._tr_verify_claims, i, pt, concepts, chunk_size)
+            self.hdls.append(h)
+            if len(self.hdls) > self.pool._max_workers:
+                self._collect_hdls(res_callback)
+        self._collect_hdls(res_callback)
+
+        merged: List[PaperConcepts] = []
+        negs_all: List[NegativeKnowledge] = []
+        unres_all: List[Dict[str, Any]] = []
+        for tpl in results:
+            v, n, u = tpl
+            merged.extend(v)
+            negs_all.extend(n)
+            unres_all.extend(u)
+        # 汇总卡片层面的负面知识（概念抽取阶段产出），按 (claim, status) 去重
+        for c in merged:
+            negs_all.extend(c.negative_knowledge)
+        seen = set()
+        uniq_negs: List[NegativeKnowledge] = []
+        for nk in negs_all:
+            key = (nk.claim.strip(), nk.status)
+            if key not in seen:
+                seen.add(key)
+                uniq_negs.append(nk)
+        write_yaml_model(path.join(self.asset_dir, 'negative_knowledge.yaml'), uniq_negs)
+        write_yaml_model(path.join(self.asset_dir, 'unresolved_claims.yaml'), unres_all)
+        logger.info(f'[3.5] 负面知识 {len(uniq_negs)} 条、未决项 {len(unres_all)} 条已汇总')
+        return merged
+
+    def _tr_verify_claims(
+        self,
+        i: int,
+        part: PartClus,
+        concepts: List[PaperConcepts],
+        chunk_size: int,
+    ) -> Tuple[int, List[PaperConcepts], List[NegativeKnowledge], List[Dict[str, Any]]]:
+        cards_pt = [c for c in concepts if c.paper in set(part.papers)]
+        logger.info(f'[3.5] 验证 part {part.no}（{len(cards_pt)} 张卡片，块大小 {chunk_size}）')
+        verified, negs, unres = self.agent.verify_claims(cards_pt, chunk_size=chunk_size)
+        return i, verified, negs, unres
 
     # ── 3. 论文聚类 ──────────────────────────────────────────
 
@@ -471,6 +524,19 @@ class TextbookOrchestrator(TextbookMixin):
                 )
             lines.append('')
 
+        # 汇总未决项附录：跨源矛盾未能裁决的条目
+        unresolved = read_yaml_model(
+            path.join(self.asset_dir, 'unresolved_claims.yaml'), List[Dict[str, Any]])
+        if unresolved:
+            lines.append('## 附录：待裁决条目\n')
+            lines.append('（验证步骤中双方证据不足、无法裁决的跨源冲突）\n')
+            for u in unresolved:
+                lines.append(
+                    f'- **{u.get("claim", "")}**（来源: {", ".join(u.get("papers", []) or [])}；'
+                    f'原因: {u.get("reason", "")}）'
+                )
+            lines.append('')
+
         full_md = '\n'.join(lines)
         out_fname = path.join(self.pj_dir, '教科书.md')
         write_text(out_fname, full_md)
@@ -487,8 +553,8 @@ class TextbookOrchestrator(TextbookMixin):
 
         paper_briefs = self.step_discover_papers()
         concept_cards = self.step_ext_concepts(paper_briefs)
-        concept_cards = self.step_verify_claims(concept_cards)
         parts = self.step_cluster_papers(paper_briefs)
+        concept_cards = self.step_verify_claims(concept_cards, parts)
         chs = self.step_cluster_papers_chs(parts, paper_briefs)
         outline_chs = self.step_gen_outline(chs, concept_cards)
         details = self.step_gen_details(outline_chs, concept_cards)
@@ -513,7 +579,11 @@ def reg_subparser(subparsers):
         help='多篇论文到可溯源教科书',
     )
     parser.add_argument('dir', help='论文文件、论文目录或 ARXIV ID（暂以本地文件/目录为主）')
-    parser.add_argument('-t', '--threads', type=int, default=8, help='线程数')
-    parser.add_argument('-c', '--check', type=int, default=3, help='校验次数')
-    parser.add_argument('-pl', '--part-limit', type=int, default=150, help='部分大小')
+    # 注意：子命令短选项会与全局短选项（-tm/-tp/-ct 等）发生 argparse 前缀歧义，
+    # 因此这里一律使用长选项（--threads 而非 -t，--check 而非 -c）。
+    parser.add_argument('--threads', type=int, default=8, help='线程数')
+    parser.add_argument('--check', type=int, default=3, help='校验次数')
+    parser.add_argument('--part-limit', type=int, default=150, help='部分大小')
+    parser.add_argument('--verify-chunk', type=int, default=15,
+                       help='claim 验证的分块大小（超过则分块并行 + 跨块对账）')
     parser.set_defaults(func=textbook)

@@ -14,10 +14,19 @@ from BookerPaperTool import openai as oai
 
 
 def _build_parser():
-    """按 __main__.main 的方式构建解析器，但不解析 sys.argv。"""
+    """按 __main__.main 的方式构建解析器，但不解析 sys.argv。
+
+    注册与 __main__.main 相同的全局短选项（-tm/-tp/-ct 等），
+    以覆盖"子命令短选项与全局短选项 argparse 前缀歧义"的场景。
+    """
     import argparse
     parser = argparse.ArgumentParser(prog="BookerPaperTool")
     parser.add_argument("-D", "--debug", action="store_true", help="调试模式")
+    parser.add_argument("-tm", "--temp", type=float, default=1)
+    parser.add_argument("-tp", "--top-p", type=float)
+    parser.add_argument("-fp", "--frequency-penalty", type=float)
+    parser.add_argument("-pp", "--presence-penalty", type=float)
+    parser.add_argument("-ct", "--conn-timeout", type=int, default=60)
     subparsers = parser.add_subparsers()
     textbook.reg_subparser(subparsers)
     textbook_any.reg_subparser(subparsers)
@@ -37,11 +46,16 @@ class TestSubcommands(unittest.TestCase):
 
     def test_textbook_args(self):
         args = _build_parser().parse_args(
-            ["-D", "textbook", "papers", "-t", "4", "-c", "2"])
+            ["-D", "textbook", "papers", "--threads", "4", "--check", "2"])
         self.assertEqual(args.dir, "papers")
         self.assertEqual(args.threads, 4)
         self.assertEqual(args.check, 2)
         self.assertTrue(args.debug)
+
+    def test_textbook_short_flag_collision(self):
+        """回归：子命令短选项 -t 与全局 -tm/-tp 前缀歧义，必须用长选项。"""
+        with self.assertRaises(SystemExit):
+            _build_parser().parse_args(["textbook", "papers", "-t", "4"])
 
     def test_textbook_any_args(self):
         args = _build_parser().parse_args(["-D", "textbook-any", "materials"])
@@ -56,7 +70,8 @@ class TestSubcommands(unittest.TestCase):
 
     def test_auto_research_args(self):
         args = _build_parser().parse_args(
-            ["auto-research", "-p", "proj", "-g", "goal", "-ms", "10", "-y"])
+            ["auto-research", "--project", "proj", "--goal", "goal",
+             "--max-steps", "10", "--yes"])
         self.assertEqual(args.project, "proj")
         self.assertEqual(args.goal, "goal")
         self.assertEqual(args.max_steps, 10)

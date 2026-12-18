@@ -169,20 +169,22 @@ def auto_research_handle(args) -> FinalReport:
 def reg_subparser(subparsers):
     p = subparsers.add_parser(
         'auto-research', help='合规科研自动化流水线（文献→假设→实验→写作→投稿包）')
+    # 注意：短选项会与全局短选项（如 -pp/--presence-penalty）发生 argparse 前缀歧义，
+    # -p 会被静默解析成 -pp，故这里一律使用长选项。
     p.add_argument(
-        '-p', '--project', default='auto_research',
+        '--project', default='auto_research',
         help='项目工作目录（也作恢复断点用）',
     )
     p.add_argument(
-        '-g', '--goal', default='',
+        '--goal', default='',
         help='研究问题/目标（必填，否则请在流程中向用户确认）',
     )
     p.add_argument(
-        '-ms', '--max-steps', type=int, default=60,
+        '--max-steps', type=int, default=60,
         help='本轮循环步数上限（提示模型收敛，默认 60）',
     )
     p.add_argument(
-        '-y', '--yes', action='store_true',
+        '--yes', action='store_true',
         help='自动批准所有审批（跳过人工确认，审计记录标记为自动批准）',
     )
     p.set_defaults(func=auto_research_handle)
