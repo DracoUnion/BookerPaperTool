@@ -516,47 +516,17 @@ class TextbookOrchestrator(TextbookMixin):
     # ── 7. 汇总导出 ──────────────────────────────────────────
 
     def step_write_book(self, outline: List[OutlineChapter], details: List[ChapterDetail], bodies: List[str]) -> str:
-        logger.info('[7] 汇总导出教科书')
-        lines = ['# 教科书\n']
+        logger.info('[7] 汇总导出教科书（仅生成 chapter_*.md，不生成教科书.md）')
+
+        # 逐章保存 chapter_*.md（正文在 step_gen_bodies 阶段已写入缓存，这里只做合并导出）
         for i, (ch, body) in enumerate(zip(outline, bodies)):
-            lines.append(f'## {ch.no}. {ch.name}\n')
-            lines.append(f'{ch.desc}\n')
-            lines.append(body)
-            lines.append('')
+            ch_fname = path.join(self.pj_dir, f'chapter_{i+1:03d}.md')
+            write_text(ch_fname, body)
+            logger.info(f'[*] 章节已写入：{ch_fname}')
 
-        # 汇总负面知识附录：确保 negative_knowledge.yaml 并入最终交付物
-        negative = read_yaml_model(path.join(self.asset_dir, 'negative_knowledge.yaml'), List[NegativeKnowledge])
-        if negative:
-            lines.append('## 附录：负面知识与边界\n')
-            lines.append('（已证伪或仅条件成立的 claim 汇总，来自跨论文验证步骤）\n')
-            for nk in negative:
-                lines.append(
-                    f'- **{nk.claim}**（{nk.status}'
-                    + (f'，来源 {nk.source_paper}' if nk.source_paper else '')
-                    + (f'，{nk.page}' if nk.page else '')
-                    + (f'：{nk.evidence}' if nk.evidence else '')
-                    + '）'
-                )
-            lines.append('')
-
-        # 汇总未决项附录：跨源矛盾未能裁决的条目
-        unresolved = read_yaml_model(
-            path.join(self.asset_dir, 'unresolved_claims.yaml'), List[Dict[str, Any]])
-        if unresolved:
-            lines.append('## 附录：待裁决条目\n')
-            lines.append('（验证步骤中双方证据不足、无法裁决的跨源冲突）\n')
-            for u in unresolved:
-                lines.append(
-                    f'- **{u.get("claim", "")}**（来源: {", ".join(u.get("papers", []) or [])}；'
-                    f'原因: {u.get("reason", "")}）'
-                )
-            lines.append('')
-
-        full_md = '\n'.join(lines)
-        out_fname = path.join(self.pj_dir, '教科书.md')
-        write_text(out_fname, full_md)
-        logger.info(f'[*] 教科书已写入：{out_fname}')
-        return out_fname
+        # 不生成教科书.md，不生成负面知识/未决项附录
+        logger.info(f'[*] 章节已写入 {self.pj_dir}')
+        return ''
 
     # ── 主流程 ───────────────────────────────────────────────
 
