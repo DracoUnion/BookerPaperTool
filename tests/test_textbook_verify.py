@@ -52,6 +52,7 @@ def _llm_args(**kw):
         host=None, user_agent="ua", no_stream=True, extra_body=None,
         conn_timeout=60, read_timeout=120, repetition_regex="",
         no_think=False, vmodel="", tti_model="", emb="",
+        verify_claims=True,
     )
     base.update(kw)
     return Namespace(**base)

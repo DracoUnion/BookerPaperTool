@@ -591,7 +591,12 @@ class TextbookOrchestrator(TextbookMixin):
         paper_briefs = self.step_discover_papers()
         concept_cards = self.step_ext_concepts(paper_briefs)
         parts = self.step_cluster_papers(paper_briefs)
-        concept_cards = self.step_verify_claims(concept_cards, parts)
+        if getattr(self.args, 'verify_claims', False):
+            concept_cards = self.step_verify_claims(concept_cards, parts)
+        else:
+            # 未开启 claim 验证：负面知识与未决项为空，下游附录写（无）
+            write_yaml_model(path.join(self.asset_dir, 'negative_knowledge.yaml'), [])
+            write_yaml_model(path.join(self.asset_dir, 'unresolved_claims.yaml'), [])
         chs = self.step_cluster_papers_chs(parts, paper_briefs)
         outline_chs = self.step_gen_outline(chs, concept_cards)
         details = self.step_gen_details(outline_chs, concept_cards)
@@ -620,6 +625,8 @@ def reg_subparser(subparsers):
     parser.add_argument('--threads', type=int, default=8, help='线程数')
     parser.add_argument('--check', type=int, default=3, help='校验次数')
     parser.add_argument('--part-limit', type=int, default=150, help='部分大小')
+    parser.add_argument('-vc', '--verify-claims', action='store_true',
+                       help='是否执行跨论文 claim 验证与负面知识汇总（关闭则跳过，附录为空）')
     parser.add_argument('--verify-chunk', type=int, default=15,
                        help='claim 验证的分块大小（超过则分块并行 + 跨块对账）')
     parser.set_defaults(func=textbook)
