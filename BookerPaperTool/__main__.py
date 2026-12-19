@@ -1,12 +1,16 @@
 import argparse
 import sys
 import os
+os.write(1, b'DEBUG_TOP_LEVEL\n')
+print(f'DEBUG_MAIN: sys.path[0]={sys.path[0]}', flush=True)
+print(f'DEBUG_MAIN: cwd={os.getcwd()}', flush=True)
 from . import __version__
 from . import (
     textbook, textbook_any, code, auto_research,
 )
 
 def main():
+    os.write(1, b'DEBUG_MAIN_START\n')
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 

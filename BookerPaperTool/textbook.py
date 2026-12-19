@@ -275,7 +275,7 @@ class TextbookOrchestrator(TextbookMixin):
         concepts: List[PaperConcepts],
         chunk_size: int,
     ) -> Tuple[int, List[PaperConcepts], List[NegativeKnowledge], List[Dict[str, Any]]]:
-        cards_pt = [c for c in concepts if c.paper in set(part.papers)]
+        cards_pt = [c for c in concepts if path.basename(c.paper) in set(part.papers)]
         logger.info(f'[3.5] 验证 part {part.no}（{len(cards_pt)} 张卡片，块大小 {chunk_size}）')
         verified, negs, unres = self.agent.verify_claims(cards_pt, chunk_size=chunk_size)
         return i, verified, negs, unres
@@ -309,8 +309,8 @@ class TextbookOrchestrator(TextbookMixin):
         for i, pt in enumerate(parts):
             paper_fnames_pt = {p for p in pt.papers}
             paper_briefs_pt = {
-                k:v for k, v in paper_briefs.items() 
-                if k in paper_fnames_pt
+                k:v for k, v in paper_briefs.items()
+                if path.basename(k) in paper_fnames_pt
             }
             h = self.pool.submit(
                 self._tr_cluster_papers_chs,
@@ -349,7 +349,7 @@ class TextbookOrchestrator(TextbookMixin):
 
     def _tr_gen_outline(
         self, idx: int,
-        ch: ChapterClus, 
+        ch: ChapterClus,
         concept_cards: List[PaperConcepts]
     ) -> Tuple[int, OutlineChapter]:
         logger.info(f'[4] 生成全书大纲 {idx + 1}')
@@ -360,8 +360,8 @@ class TextbookOrchestrator(TextbookMixin):
         ch_fnames = ch.papers
         ch_fnames_set = set(ch_fnames)
         ch_cards = [
-            c for c in concept_cards 
-            if c.paper in ch_fnames_set
+            c for c in concept_cards
+            if path.basename(c.paper) in ch_fnames_set
         ]
         outline = self.agent.gen_ch_outline(ch_fnames, ch_cards)
         for _ in range(self.check):
@@ -421,20 +421,20 @@ class TextbookOrchestrator(TextbookMixin):
     @staticmethod
     def _cards_ch_outline(outline: OutlineChapter, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            s.paper
+            path.basename(s.paper)
             for n in outline.nodes
             for s in n.src
         }
-        return [c for c in cards if c.paper in papers]
+        return [c for c in cards if path.basename(c.paper) in papers]
 
     @staticmethod
     def _cards_ch_detail(detail: ChapterDetail, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            s.paper
+            path.basename(s.paper)
             for u in detail.units
             for s in u.sources
         }
-        return [c for c in cards if c.paper in papers]
+        return [c for c in cards if path.basename(c.paper) in papers]
 
     def _tr_gen_detail(self, i: int, outline: List[OutlineChapter], concept_cards: List[PaperConcepts]) -> Tuple[int, ChapterDetail]:
         logger.info(f'[5] 编写第{i+1}章细纲')
@@ -475,6 +475,8 @@ class TextbookOrchestrator(TextbookMixin):
             if len(self.hdls) > self.pool._max_workers:
                 self._collect_hdls(res_callback)
         self._collect_hdls(res_callback)
+
+        print(f'DEBUG step_gen_bodies: bodies={len(bodies)}, non_none={[b for b in bodies if b is not None]}, has_empty_strings={[i for i,b in enumerate(bodies) if b == ""]}', flush=True)
 
         # 跨章一致性：正文齐备后顺序校验（线程间依赖上一章正文）
         for i in range(1, len(bodies)):
@@ -517,6 +519,7 @@ class TextbookOrchestrator(TextbookMixin):
 
     def step_write_book(self, outline: List[OutlineChapter], details: List[ChapterDetail], bodies: List[str]) -> str:
         logger.info('[7] 汇总导出教科书（仅生成 chapter_*.md，不生成教科书.md）')
+        print(f'DEBUG step_write_book: pj_dir={self.pj_dir}, len(outline)={len(outline)}, len(bodies)={len(bodies)}')
 
         # 逐章保存 chapter_*.md（正文在 step_gen_bodies 阶段已写入缓存，这里只做合并导出）
         for i, (ch, body) in enumerate(zip(outline, bodies)):
@@ -535,17 +538,27 @@ class TextbookOrchestrator(TextbookMixin):
             raise ValueError('请提供论文文件、论文目录或 ARXIV ID')
         os.makedirs(self.pj_dir, exist_ok=True)
         logger.info(self.args)
+        import sys
+        print(f'DEBUG_RUN: starting run(), dir={self.args.dir}', flush=True)
+        os.write(1, b'DEBUG_RUN_OS_WRITE\n')
 
         paper_briefs = self.step_discover_papers()
+        print(f'DEBUG run: paper_briefs={len(paper_briefs)} items', flush=True)
         concept_cards = self.step_ext_concepts(paper_briefs)
+        print(f'DEBUG run: concept_cards={len(concept_cards)} items', flush=True)
         parts = self.step_cluster_papers(paper_briefs)
+        print(f'DEBUG run: parts={len(parts)} items', flush=True)
         concept_cards = self.step_verify_claims(concept_cards, parts)
+        print(f'DEBUG run: concept_cards after verify={len(concept_cards)} items', flush=True)
         chs = self.step_cluster_papers_chs(parts, paper_briefs)
+        print(f'DEBUG run: chs={len(chs)} items', flush=True)
         outline_chs = self.step_gen_outline(chs, concept_cards)
+        print(f'DEBUG run: outline_chs={len(outline_chs)} items', flush=True)
         details = self.step_gen_details(outline_chs, concept_cards)
+        print(f'DEBUG run: details={len(details)} items', flush=True)
         bodies = self.step_gen_bodies(outline_chs, details, concept_cards)
+        print(f'DEBUG run: bodies={len(bodies)} items', flush=True)
         self.step_write_book(outline_chs, details, bodies)
-
         logger.info(f'[*] 已完成，目标文件已写入 {self.pj_dir}')
 
 
