@@ -574,7 +574,7 @@ class TextbookOrchestrator(TextbookMixin):
         outline_chs = self.step_gen_outline(chs, concept_cards)
         details = self.step_gen_details(outline_chs, concept_cards)
         bodies = self.step_gen_bodies(outline_chs, details, concept_cards)
-        # self.step_write_book(outline_chs, details, bodies)
+        self.step_write_book(outline_chs, details, bodies)
 
         logger.info(f'[*] 已完成，目标文件已写入 {self.pj_dir}')
 
