@@ -19,7 +19,7 @@ import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor, Future
 from os import path
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Tuple, Optional, Any
 
 import yaml
 from pydantic import BaseModel, parse_obj_as
@@ -476,8 +476,6 @@ class TextbookOrchestrator(TextbookMixin):
                 self._collect_hdls(res_callback)
         self._collect_hdls(res_callback)
 
-        print(f'DEBUG step_gen_bodies: bodies={len(bodies)}, non_none={[b for b in bodies if b is not None]}, has_empty_strings={[i for i,b in enumerate(bodies) if b == ""]}', flush=True)
-
         # 跨章一致性：正文齐备后顺序校验（线程间依赖上一章正文）
         for i in range(1, len(bodies)):
             if not bodies[i] or not bodies[i-1]:
@@ -517,19 +515,70 @@ class TextbookOrchestrator(TextbookMixin):
 
     # ── 7. 汇总导出 ──────────────────────────────────────────
 
-    def step_write_book(self, outline: List[OutlineChapter], details: List[ChapterDetail], bodies: List[str]) -> str:
-        logger.info('[7] 汇总导出教科书（仅生成 chapter_*.md，不生成教科书.md）')
-        print(f'DEBUG step_write_book: pj_dir={self.pj_dir}, len(outline)={len(outline)}, len(bodies)={len(bodies)}')
+    def step_write_book(
+        self,
+        outline: List[OutlineChapter],
+        details: List[ChapterDetail],
+        bodies: List[str],
+    ) -> str:
+        """汇总导出教科书：逐章 chapter_*.md，再合并为教科书.md并附上负面知识与未决项附录。"""
+        logger.info('[7] 汇总导出教科书')
 
-        # 逐章保存 chapter_*.md（正文在 step_gen_bodies 阶段已写入缓存，这里只做合并导出）
+        chapter_mds: List[str] = []
         for i, (ch, body) in enumerate(zip(outline, bodies)):
+            body = body or ''
+            chapter_mds.append(body)
             ch_fname = path.join(self.pj_dir, f'chapter_{i+1:03d}.md')
             write_text(ch_fname, body)
             logger.info(f'[*] 章节已写入：{ch_fname}')
 
-        # 不生成教科书.md，不生成负面知识/未决项附录
-        logger.info(f'[*] 章节已写入 {self.pj_dir}')
-        return ''
+        # 合并各章正文
+        parts: List[str] = ['# 教科书（可溯源）\n']
+        parts.append('本教科书由多篇论文自动生成，各章正文详见同目录下的 `chapter_*.md`。\n')
+        for i, body in enumerate(chapter_mds):
+            parts.append(f'\n## 第 {i+1} 章：{outline[i].name}\n\n{body}\n')
+
+        # 附录：负面知识与边界（来自 claim 验证与跨块对账的汇总）
+        negs = read_yaml_model(
+            path.join(self.asset_dir, 'negative_knowledge.yaml'),
+            List[NegativeKnowledge],
+        ) or []
+        parts.append('\n## 附录：负面知识与边界\n')
+        parts.append(
+            '以下主张经跨论文比对被证伪，或仅在特定条件下成立，不应作为正面结论采用：\n'
+        )
+        if negs:
+            for nk in negs:
+                page = f'，第 {nk.page} 页' if nk.page else ''
+                parts.append(
+                    f'- **{nk.claim}** [{nk.status}]：{nk.evidence}'
+                    f'（来源：{nk.source_paper}{page}）\n'
+                )
+        else:
+            parts.append('（无）\n')
+
+        # 附录：待裁决条目（跨块对账留下的未决冲突）
+        unres = read_yaml_model(
+            path.join(self.asset_dir, 'unresolved_claims.yaml'),
+            List[Dict[str, Any]],
+        ) or []
+        parts.append('\n## 附录：待裁决条目\n')
+        parts.append(
+            '以下条目因多源证据不足或互相冲突，未能在本版教科书中裁决，需人工介入：\n'
+        )
+        if unres:
+            for u in unres:
+                papers = u.get('papers', [])
+                parts.append(
+                    f'- **{u.get("claim", "")}**：涉及 {papers}，原因：{u.get("reason", "")}\n'
+                )
+        else:
+            parts.append('（无）\n')
+
+        book_fname = path.join(self.pj_dir, '教科书.md')
+        write_text(book_fname, ''.join(parts))
+        logger.info(f'[*] 教科书已写入：{book_fname}')
+        return book_fname
 
     # ── 主流程 ───────────────────────────────────────────────
 
@@ -538,26 +587,15 @@ class TextbookOrchestrator(TextbookMixin):
             raise ValueError('请提供论文文件、论文目录或 ARXIV ID')
         os.makedirs(self.pj_dir, exist_ok=True)
         logger.info(self.args)
-        import sys
-        print(f'DEBUG_RUN: starting run(), dir={self.args.dir}', flush=True)
-        os.write(1, b'DEBUG_RUN_OS_WRITE\n')
 
         paper_briefs = self.step_discover_papers()
-        print(f'DEBUG run: paper_briefs={len(paper_briefs)} items', flush=True)
         concept_cards = self.step_ext_concepts(paper_briefs)
-        print(f'DEBUG run: concept_cards={len(concept_cards)} items', flush=True)
         parts = self.step_cluster_papers(paper_briefs)
-        print(f'DEBUG run: parts={len(parts)} items', flush=True)
         concept_cards = self.step_verify_claims(concept_cards, parts)
-        print(f'DEBUG run: concept_cards after verify={len(concept_cards)} items', flush=True)
         chs = self.step_cluster_papers_chs(parts, paper_briefs)
-        print(f'DEBUG run: chs={len(chs)} items', flush=True)
         outline_chs = self.step_gen_outline(chs, concept_cards)
-        print(f'DEBUG run: outline_chs={len(outline_chs)} items', flush=True)
         details = self.step_gen_details(outline_chs, concept_cards)
-        print(f'DEBUG run: details={len(details)} items', flush=True)
         bodies = self.step_gen_bodies(outline_chs, details, concept_cards)
-        print(f'DEBUG run: bodies={len(bodies)} items', flush=True)
         self.step_write_book(outline_chs, details, bodies)
         logger.info(f'[*] 已完成，目标文件已写入 {self.pj_dir}')
 
