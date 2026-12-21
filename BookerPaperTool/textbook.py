@@ -210,8 +210,10 @@ class TextbookOrchestrator(TextbookMixin):
     def _tr_ext_concepts(self, i: int, fname: str) -> Tuple[int, PaperConcepts]:
         logger.info(f'[2] 抽取论文 {fname} 的概念卡片')
         text = self.agent.read_paper(fname)
-        cache_fname = path.join(self.asset_dir,
-            'ccpt_' + fname.replace('/', '----') +  '.yaml')
+        cache_fname = path.join(
+            self.asset_dir,
+            'ccpt_' + fname.replace('/', '----').replace(':', '-') +  '.yaml'
+        )
         r = read_yaml_model(cache_fname, PaperConcepts)
         if r is None:
             r = self.agent.ext_concepts(fname, text)
