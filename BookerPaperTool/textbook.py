@@ -624,7 +624,7 @@ def reg_subparser(subparsers):
     # 因此这里一律使用长选项（--threads 而非 -t，--check 而非 -c）。
     parser.add_argument('--threads', type=int, default=8, help='线程数')
     parser.add_argument('--check', type=int, default=3, help='校验次数')
-    parser.add_argument('--part-limit', type=int, default=150, help='部分大小')
+    parser.add_argument('-pl', '--part-limit', type=int, default=50, help='部分大小')
     parser.add_argument('-vc', '--verify-claims', action='store_true',
                        help='是否执行跨论文 claim 验证与负面知识汇总（关闭则跳过，附录为空）')
     parser.add_argument('--verify-chunk', type=int, default=15,
