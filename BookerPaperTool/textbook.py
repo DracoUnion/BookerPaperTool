@@ -143,7 +143,7 @@ class TextbookMixin:
         return prob
 
     def _collect_hdls(self, res_callback=None, write_callback=None) -> None:
-        save_step = max(min(len(self.hdls) // 5, 100, 1), 1)
+        save_step = max(min(len(self.hdls) // 5, 100), 1)
         for i, h in enumerate(self.hdls):
             r = h.result()
             if res_callback: res_callback(r)
