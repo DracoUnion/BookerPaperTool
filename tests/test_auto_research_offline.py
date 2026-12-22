@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""auto-resource 离线流程测试（不调用大模型）。
+"""auto-research 离线流程测试（不调用大模型）。
 
-通过 unittest.mock 替换 AutoResearchTools._call_llm，返回阶段化假数据，
+通过 unittest.mock 替换 AutoResearchAgent._call，返回阶段化假数据，
 验证编排器的 23 阶段固定顺序执行、PIVOT/REFINE 回环、断点续传、
 论文长度参数下发以及 deliverables 打包。
 
@@ -16,9 +16,8 @@ import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
-from BookerPaperTool.auto_research import AutoResearchOrchestrator, STAGE_TOOL_MAP
-from BookerPaperTool.auto_research_models import PipelineStateClaw
-from BookerPaperTool import auto_research_tools as tools_mod
+from BookerPaperTool.auto_research import AutoResearchOrchestrator
+from BookerPaperTool import auto_research_agent as agent_mod
 
 
 def _make_args(**kw):
@@ -37,7 +36,7 @@ def _make_args(**kw):
     return Namespace(**base)
 
 
-def _fake_llm(self, pmt, out_model, *, max_tokens=None, **kw):
+def _fake_call(self, pmt, out_model, cache_tag, *, max_tokens=None, **kw):
     """根据输出模型类名返回对应的假阶段结果。"""
     name = out_model.__name__
     if name == 'TopicInitOutput':
@@ -98,7 +97,7 @@ class TestOfflinePipeline(unittest.TestCase):
 
     def test_full_23_stages_run(self):
         args = _make_args(project=self.tmpdir)
-        with patch.object(tools_mod.AutoResearchTools, '_call_llm', _fake_llm):
+        with patch.object(agent_mod.AutoResearchAgent, '_call', _fake_call):
             orch = AutoResearchOrchestrator(args)
             result = orch.run()
 
@@ -114,14 +113,15 @@ class TestOfflinePipeline(unittest.TestCase):
         self.assertTrue(os.path.isdir(deliv), f'deliverables 目录未生成：{deliv}')
 
         # 每个阶段目录都应有 output.json
+        from BookerPaperTool.auto_research_agent import STAGE_NAMES
         for sn in range(1, 24):
-            out_path = os.path.join(self.tmpdir, f'stage-{sn:02d}_{__import__("BookerPaperTool.auto_research_tools", fromlist=["STAGE_NAMES"]).STAGE_NAMES[sn].lower()}', 'output.json')
+            out_path = os.path.join(self.tmpdir, f'stage-{sn:02d}_{STAGE_NAMES[sn].lower()}', 'output.json')
             self.assertTrue(os.path.isfile(out_path), f'阶段 {sn} 缺少 output.json')
 
     def test_from_stage_resume(self):
         """断点续传：先跑到第 5 阶段，再从第 6 阶段继续。"""
         args = _make_args(project=self.tmpdir, to_stage=5)
-        with patch.object(tools_mod.AutoResearchTools, '_call_llm', _fake_llm):
+        with patch.object(agent_mod.AutoResearchAgent, '_call', _fake_call):
             orch = AutoResearchOrchestrator(args)
             orch.run()
 
@@ -130,7 +130,7 @@ class TestOfflinePipeline(unittest.TestCase):
 
         # 从第 6 阶段继续跑到 23
         args2 = _make_args(project=self.tmpdir, from_stage=6, to_stage=23)
-        with patch.object(tools_mod.AutoResearchTools, '_call_llm', _fake_llm):
+        with patch.object(agent_mod.AutoResearchAgent, '_call', _fake_call):
             orch2 = AutoResearchOrchestrator(args2)
             result2 = orch2.run()
 
@@ -143,13 +143,13 @@ class TestOfflinePipeline(unittest.TestCase):
         args = _make_args(project=self.tmpdir, paper_min_words=4000, paper_max_words=9000, to_stage=17)
         captured = {}
 
-        def _capture_llm(self, pmt, out_model, *, max_tokens=None, **kw):
+        def _capture_call(self, pmt, out_model, cache_tag, *, max_tokens=None, **kw):
             if out_model.__name__ == 'PaperDraftOutput':
                 captured['min_words'] = kw.get('min_words')
                 captured['max_words'] = kw.get('max_words')
-            return _fake_llm(self, pmt, out_model, max_tokens=max_tokens, **kw)
+            return _fake_call(self, pmt, out_model, cache_tag, max_tokens=max_tokens, **kw)
 
-        with patch.object(tools_mod.AutoResearchTools, '_call_llm', _capture_llm):
+        with patch.object(agent_mod.AutoResearchAgent, '_call', _capture_call):
             orch = AutoResearchOrchestrator(args)
             orch.run()
 
@@ -162,15 +162,15 @@ class TestOfflinePipeline(unittest.TestCase):
 
         call_count = {'n': 0}
 
-        def _pivot_llm(self, pmt, out_model, *, max_tokens=None, **kw):
+        def _pivot_call(self, pmt, out_model, cache_tag, *, max_tokens=None, **kw):
             call_count['n'] += 1
             name = out_model.__name__
             if name == 'ResearchDecisionOutput':
                 # 第 15 阶段返回 PIVOT，触发回滚
                 return out_model(stage='RESEARCH_DECISION', status='done', decision='pivot', justification='need pivot', evidence='', next_actions=[])
-            return _fake_llm(self, pmt, out_model, max_tokens=max_tokens, **kw)
+            return _fake_call(self, pmt, out_model, cache_tag, max_tokens=max_tokens, **kw)
 
-        with patch.object(tools_mod.AutoResearchTools, '_call_llm', _pivot_llm):
+        with patch.object(agent_mod.AutoResearchAgent, '_call', _pivot_call):
             orch = AutoResearchOrchestrator(args)
             result = orch.run()
 

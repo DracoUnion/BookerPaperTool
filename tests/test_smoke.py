@@ -102,7 +102,7 @@ class TestModuleApi(unittest.TestCase):
             (textbook, ["TextbookOrchestrator", "TextbookAgent", "textbook", "reg_subparser"]),
             (textbook_any, ["Any2TextbookOrchestrator", "Any2TextbookTools", "textbook_any", "reg_subparser"]),
             (code, ["CodeOrchestrator", "CodeAgent", "code", "reg_subparser"]),
-            (auto_research, ["AutoResearchOrchestrator", "AutoResearchTools", "auto_research_handle", "reg_subparser"]),
+            (auto_research, ["AutoResearchOrchestrator", "AutoResearchAgent", "auto_research_handle", "reg_subparser"]),
         ]
         for mod, names in pairs:
             for name in names:
