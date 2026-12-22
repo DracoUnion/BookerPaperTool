@@ -14,10 +14,12 @@ import shutil
 import tempfile
 import unittest
 from argparse import Namespace
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from BookerPaperTool.auto_research import AutoResearchOrchestrator
 from BookerPaperTool import auto_research_agent as agent_mod
+from BookerPaperTool.auto_research_models import Citation, PaperSearchResult
 
 
 def _make_args(**kw):
@@ -95,6 +97,38 @@ def _fake_call(self, pmt, out_model, cache_tag, *, max_tokens=None, **kw):
     return out_model(stage='UNKNOWN', status='done')
 
 
+def _fake_search_arxiv(self, query, max_results=10, categories=None):
+    """离线桩：返回一条 canned arXiv 真实文献（不打网络）。"""
+    return PaperSearchResult(query=query, papers=[
+        Citation(source_id='2001.00001', title='Canned Real Paper A',
+                 authors=['Some Author'], year=2020, venue='arXiv',
+                 url='https://arxiv.org/abs/2001.00001', doi='',
+                 abstract='canned abstract', categories=['cs.CV'], verified=True),
+    ])
+
+
+def _fake_search_s2(self, query, limit=10):
+    """离线桩：返回一条 canned Semantic Scholar 真实文献（不打网络）。"""
+    return PaperSearchResult(query=query, papers=[
+        Citation(source_id='s2canned001', title='Canned S2 Paper B',
+                 authors=['S2 Author'], year=2021, venue='arXiv',
+                 url='https://arxiv.org/abs/2105.00001', doi='10.1234/canned',
+                 abstract='canned s2', categories=['cs.LG'], verified=True),
+    ])
+
+
+@contextmanager
+def _patch_agent(fake_call):
+    """同时打桩 _call（LLM）与 search_*（真实检索），保证离线测试不打网络。
+
+    validate_citations 是纯正则、无网络，无需打桩。
+    """
+    with patch.object(agent_mod.AutoResearchAgent, '_call', fake_call), \
+         patch.object(agent_mod.AutoResearchAgent, 'search_arxiv', _fake_search_arxiv), \
+         patch.object(agent_mod.AutoResearchAgent, 'search_semantic_scholar', _fake_search_s2):
+        yield
+
+
 class TestOfflinePipeline(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix='ar_offline_')
@@ -104,7 +138,7 @@ class TestOfflinePipeline(unittest.TestCase):
 
     def test_full_23_stages_run(self):
         args = _make_args(project=self.tmpdir)
-        with patch.object(agent_mod.AutoResearchAgent, '_call', _fake_call):
+        with _patch_agent(_fake_call):
             orch = AutoResearchOrchestrator(args)
             result = orch.run()
 
@@ -128,6 +162,14 @@ class TestOfflinePipeline(unittest.TestCase):
         self.assertIn('## 参考文献', final_text, 'paper_final.md 未包含参考文献一节')
         self.assertIn('smith2020', final_text, 'paper_final.md 未包含具体参考文献条目')
 
+        # 真实检索应并入 Stage 4 的 candidates（canned arXiv 条目可见）
+        stage4 = os.path.join(self.tmpdir, 'stage-04_literature_collect', 'output.json')
+        with open(stage4, encoding='utf-8') as f:
+            cands = json.load(f).get('candidates', [])
+        self.assertTrue(
+            any(c.get('source') == 'arxiv' and c.get('id') == '2001.00001' for c in cands),
+            'Stage 4 candidates 未并入真实 arXiv 检索结果')
+
         # 每个阶段目录都应有 output.json
         from BookerPaperTool.auto_research_agent import STAGE_NAMES
         for sn in range(1, 24):
@@ -137,7 +179,7 @@ class TestOfflinePipeline(unittest.TestCase):
     def test_from_stage_resume(self):
         """断点续传：先跑到第 5 阶段，再从第 6 阶段继续。"""
         args = _make_args(project=self.tmpdir, to_stage=5)
-        with patch.object(agent_mod.AutoResearchAgent, '_call', _fake_call):
+        with _patch_agent(_fake_call):
             orch = AutoResearchOrchestrator(args)
             orch.run()
 
@@ -146,7 +188,7 @@ class TestOfflinePipeline(unittest.TestCase):
 
         # 从第 6 阶段继续跑到 23
         args2 = _make_args(project=self.tmpdir, from_stage=6, to_stage=23)
-        with patch.object(agent_mod.AutoResearchAgent, '_call', _fake_call):
+        with _patch_agent(_fake_call):
             orch2 = AutoResearchOrchestrator(args2)
             result2 = orch2.run()
 
@@ -165,7 +207,7 @@ class TestOfflinePipeline(unittest.TestCase):
                 captured['max_words'] = kw.get('max_words')
             return _fake_call(self, pmt, out_model, cache_tag, max_tokens=max_tokens, **kw)
 
-        with patch.object(agent_mod.AutoResearchAgent, '_call', _capture_call):
+        with _patch_agent(_capture_call):
             orch = AutoResearchOrchestrator(args)
             orch.run()
 
@@ -186,7 +228,7 @@ class TestOfflinePipeline(unittest.TestCase):
                 return out_model(stage='RESEARCH_DECISION', status='done', decision='pivot', justification='need pivot', evidence='', next_actions=[])
             return _fake_call(self, pmt, out_model, cache_tag, max_tokens=max_tokens, **kw)
 
-        with patch.object(agent_mod.AutoResearchAgent, '_call', _pivot_call):
+        with _patch_agent(_pivot_call):
             orch = AutoResearchOrchestrator(args)
             result = orch.run()
 

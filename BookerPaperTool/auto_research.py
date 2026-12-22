@@ -6,11 +6,12 @@ import shutil
 import subprocess
 import datetime
 from os import path
-from typing import Any, Dict, Type
+from typing import Any, Dict, List, Type
 
 from .auto_research_models import (
     PipelineStateClaw,
     StageResult,
+    Citation, PaperSearchResult,
     TopicInitOutput, ProblemDecomposeOutput,
     SearchStrategyOutput, LiteratureCollectOutput, LiteratureScreenOutput, KnowledgeExtractOutput,
     SynthesisOutput, HypothesisGenOutput,
@@ -177,10 +178,69 @@ class AutoResearchOrchestrator:
 
     def stage_literature_collect(self) -> LiteratureCollectOutput:
         prev3 = self._load_stage_output(3, SearchStrategyOutput)
-        return self.agent.stage_literature_collect(
+        # 真实检索：arXiv + Semantic Scholar 拉真实候选（失败自动降级为空，不中断）
+        real_items = self._real_literature()
+        res = self.agent.stage_literature_collect(
             topic=self.topic,
             plan_text=getattr(prev3, 'search_plan_yaml', '') if prev3 else '',
         )
+        # 真实条目优先并入 candidates（按 id/title 去重）；无网络时 res.candidates 保持 LLM 原样
+        if real_items:
+            res.candidates = self._merge_candidates(res.candidates, real_items)
+            logger.info('Stage 4 并入 %d 条真实检索文献（arXiv/Semantic Scholar）', len(real_items))
+        return res
+
+    # ── 真实文献检索辅助 ─────────────────────────────────────────
+
+    def _real_literature(self) -> List[Dict[str, Any]]:
+        """调用真实 API 拉文献，转成 candidates 用的 dict 列表；网络失败返回 []（降级）。"""
+        items: List[Dict[str, Any]] = []
+        try:
+            items.extend(self._citations_to_dicts(
+                self.agent.search_arxiv(self.topic, max_results=10).papers, source='arxiv'))
+        except Exception as ex:
+            logger.warning('arXiv 真实检索降级：%s', ex)
+        try:
+            items.extend(self._citations_to_dicts(
+                self.agent.search_semantic_scholar(self.topic, limit=10).papers,
+                source='semantic_scholar'))
+        except Exception as ex:
+            logger.warning('Semantic Scholar 真实检索降级：%s', ex)
+        return items
+
+    @staticmethod
+    def _citations_to_dicts(papers: List[Citation], source: str) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for p in papers or []:
+            out.append({
+                'id': p.source_id,
+                'title': p.title,
+                'source': source,
+                'url': p.url or p.doi or '',
+                'doi': p.doi,
+                'year': p.year,
+                'venue': p.venue,
+                'authors': p.authors,
+                'abstract': p.abstract,
+                'verified': p.verified,
+            })
+        return out
+
+    @staticmethod
+    def _merge_candidates(llm_candidates: List[Dict[str, Any]],
+                         real_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """真实条目优先，再并入 LLM 独有的候选（按 id/title 去重）。"""
+        seen = set()
+        merged: List[Dict[str, Any]] = []
+        for c in (real_items or []):
+            key = c.get('id') or c.get('title', '')
+            seen.add(key)
+            merged.append(c)
+        for c in (llm_candidates or []):
+            key = c.get('id') or c.get('title', '')
+            if key and key not in seen:
+                merged.append(c)
+        return merged
 
     def stage_literature_screen(self) -> LiteratureScreenOutput:
         prev4 = self._load_stage_output(4, LiteratureCollectOutput)
@@ -433,10 +493,22 @@ class AutoResearchOrchestrator:
 
     def stage_citation_verify(self) -> CitationVerifyOutput:
         prev22 = self._load_stage_output(22, ExportPublishOutput)
-        return self.agent.stage_citation_verify(
-            tex=getattr(prev22, 'paper_tex', '') if prev22 else '',
-            bib=getattr(prev22, 'references_bib', '') if prev22 else '',
-        )
+        tex = getattr(prev22, 'paper_tex', '') if prev22 else ''
+        bib = getattr(prev22, 'references_bib', '') if prev22 else ''
+        # 确定性正则对账：LaTeX \cite{} key 是否都有对应 bibtex 条目（无网络）
+        reg = self.agent.validate_citations(tex, bib)
+        # LLM 四层核验（arXiv ID → DOI → 标题匹配 → 相关性）
+        res = self.agent.stage_citation_verify(tex=tex, bib=bib)
+        # 正则发现缺失引用 → 并入 removed_citations；报告追加正则结论
+        if reg.missing_citations:
+            res.removed_citations = sorted(
+                set(res.removed_citations or []) | set(reg.missing_citations))
+        reg_note = '; '.join(reg.issues) if reg.issues else '全部 \\cite 均有对应 bibtex 条目'
+        res.verification_report = (
+            (res.verification_report or '').rstrip()
+            + ('\n' if res.verification_report else '')
+            + f'[正则对账 valid={reg.valid}] {reg_note}')
+        return res
 
     # ── 状态文本快捷属性（供写作阶段读取） ────────────────────
 
