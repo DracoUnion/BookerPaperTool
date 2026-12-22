@@ -17,6 +17,39 @@ class StageResult(BaseModel):
 
 
 # ═════════════════════════════════════════════════════════════════════
+# 文献检索模型（真实 API 返回，非 LLM 生成）
+# ═════════════════════════════════════════════════════════════════════
+
+
+class Citation(BaseModel):
+    """一条真实文献引用记录（仅来自检索工具的返回）"""
+    source_id: str = Field(..., description="来源ID，如 arXiv ID 或 S2 paperId")
+    title: str = Field(..., description="论文标题")
+    authors: List[str] = Field(default_factory=list, description="作者列表")
+    year: Optional[int] = Field(None, description="发表年份")
+    venue: str = Field("", description="发表刊物/会议")
+    url: str = Field("", description="原文链接")
+    doi: str = Field("", description="DOI")
+    abstract: str = Field("", description="摘要")
+    categories: List[str] = Field(default_factory=list, description="论文分类")
+    verified: bool = Field(True, description="是否为检索工具返回的真实元数据")
+
+
+class PaperSearchResult(BaseModel):
+    """文献检索结果"""
+    query: str = Field(..., description="检索词")
+    papers: List[Citation] = Field(default_factory=list, description="检索到的论文列表")
+
+
+class CitationValidation(BaseModel):
+    """LaTeX 引用 vs bibtex 校验结果"""
+    valid: bool = Field(..., description="是否所有引用都有对应条目")
+    missing_citations: List[str] = Field(default_factory=list, description="LaTeX 引用但 bibtex 缺失的 key")
+    unused_citations: List[str] = Field(default_factory=list, description="bibtex 存在但未被引用的 key")
+    issues: List[str] = Field(default_factory=list, description="其他问题")
+
+
+# ═════════════════════════════════════════════════════════════════════
 # Phase A: 研究界定 (Stage 1-2)
 # ═════════════════════════════════════════════════════════════════════
 

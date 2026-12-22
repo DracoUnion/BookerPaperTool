@@ -12,14 +12,17 @@
 - 复用 auto_research_pmt 提示词和 auto_research_models Pydantic 模型
 """
 
+import logging
 import os
+import re
+import xml.etree.ElementTree as ET
 from os import path
-from typing import Type
+from typing import Any, Dict, List, Optional, Type
 
 from pydantic import BaseModel
 
 from .util import gen_objs_md5, read_yaml_model, write_yaml_model, ext_code_block
-from .openai import OpenAIClient
+from .openai import OpenAIClient, request_retry
 from .auto_research_models import *  # noqa: F401, F403
 from .auto_research_pmt import (  # noqa: F401, F403
     _JSON_OUT,
@@ -32,6 +35,11 @@ from .auto_research_pmt import (  # noqa: F401, F403
     PAPER_OUTLINE_PMT, PAPER_DRAFT_PMT, PEER_REVIEW_PMT, PAPER_REVISION_PMT,
     QUALITY_GATE_PMT, KNOWLEDGE_ARCHIVE_PMT, EXPORT_PUBLISH_PMT, CITATION_VERIFY_PMT,
 )
+
+logger = logging.getLogger(__name__)
+
+# arXiv Atom 命名空间（tool_search_arxiv 解析用）
+_ARXIV_NS = {'a': 'http://www.w3.org/2005/Atom'}
 
 # 23 阶段序号 -> 阶段名映射（与 AutoResearchClaw 一致）
 STAGE_NAMES = {
@@ -340,4 +348,135 @@ class AutoResearchAgent:
         return self._call(
             CITATION_VERIFY_PMT, CitationVerifyOutput, 'citation_verify',
             tex=tex, bib=bib,
+        )
+
+    # ══════════════════════════════════════════════════════════════════
+    # 真实 API 工具（非 LLM 调用，带文件缓存）
+    # 由 AutoResearchTools 的 tool_search_arxiv / tool_search_semantic_scholar
+    # / tool_validate_citations 提取而来，去掉 tool_ 前缀，方法名对应 search_*
+    # 与 validate_*。供编排器在文献发现（Stage 4-6）与引用核验（Stage 23）复用。
+    # ══════════════════════════════════════════════════════════════════
+
+    def _api_cache_fname(self, prefix: str, *objs) -> str:
+        """真实 API 工具的文件缓存路径（命中则免请求）。"""
+        return path.join(self.pj_dir, f'{prefix}_{gen_objs_md5(*objs)}.yaml')
+
+    def search_arxiv(self, query: str, max_results: int = 10,
+                     categories: Optional[List[str]] = None) -> PaperSearchResult:
+        """检索 arXiv（真实 API），返回论文元数据。不得编造引用。"""
+        cache_fname = self._api_cache_fname('arxiv', query, max_results, categories)
+        r = read_yaml_model(cache_fname, PaperSearchResult)
+        if r:
+            return r
+        if categories:
+            cat_terms = ' OR ALL:'.join(f'cat:{c}' for c in categories)
+            search_query = f'(all:"{query}") AND ALL:{cat_terms}'
+        else:
+            search_query = f'all:"{query}"'
+        from urllib.parse import quote
+        url = ('http://export.arxiv.org/api/query?'
+               f'search_query={quote(search_query)}'
+               f'&max_results={max_results}&sortBy=relevance')
+        papers: List[Citation] = []
+        try:
+            resp = request_retry('GET', url, timeout=30)
+            root = ET.fromstring(resp.text)
+            for entry in root.findall('a:entry', _ARXIV_NS):
+                eid = entry.findtext('a:id', default='', namespaces=_ARXIV_NS)
+                aid = eid.split('/abs/')[-1]
+                title = ' '.join(
+                    entry.findtext('a:title', default='', namespaces=_ARXIV_NS).split())
+                abstract = ' '.join(
+                    entry.findtext('a:summary', default='', namespaces=_ARXIV_NS).split())
+                published = entry.findtext('a:published', default='', namespaces=_ARXIV_NS)
+                year = int(published[:4]) if published and published[:4].isdigit() else None
+                authors = [
+                    a.findtext('a:name', default='', namespaces=_ARXIV_NS)
+                    for a in entry.findall('a:author', _ARXIV_NS)
+                ]
+                cats = [
+                    c.attrib.get('term', '')
+                    for c in entry.findall('a:category', _ARXIV_NS)
+                ]
+                papers.append(Citation(
+                    source_id=aid, title=title, authors=authors, year=year,
+                    venue='arXiv', url=f'https://arxiv.org/abs/{aid}',
+                    abstract=abstract, categories=cats, verified=True,
+                ))
+        except Exception as ex:
+            logger.warning('arXiv 检索失败：%s', ex)
+        result = PaperSearchResult(query=query, papers=papers)
+        write_yaml_model(cache_fname, result)
+        return result
+
+    def _s2_headers(self) -> Dict[str, str]:
+        """可选 Semantic Scholar API key（环境变量 S2_API_KEY），提高限流额度。"""
+        key = os.environ.get('S2_API_KEY', '').strip()
+        return {'x-api-key': key} if key else {}
+
+    def _s2_request(self, url: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        try:
+            resp = request_retry('GET', url, params=params,
+                                 headers=self._s2_headers(), timeout=30)
+            if resp.status_code == 429:
+                logger.warning('Semantic Scholar 限流(429)；可用环境变量 '
+                               'S2_API_KEY 提高额度。返回空结果。')
+                return None
+            return resp.json()
+        except Exception as ex:
+            logger.warning('Semantic Scholar 请求失败：%s', ex)
+            return None
+
+    def search_semantic_scholar(self, query: str, limit: int = 10) -> PaperSearchResult:
+        """检索 Semantic Scholar（真实 API），返回论文元数据。"""
+        cache_fname = self._api_cache_fname('s2', query, limit)
+        r = read_yaml_model(cache_fname, PaperSearchResult)
+        if r:
+            return r
+        limit = max(1, min(int(limit or 10), 100))
+        papers: List[Citation] = []
+        data = self._s2_request(
+            'https://api.semanticscholar.org/graph/v1/paper/search',
+            {'query': query, 'limit': limit,
+             'fields': 'title,authors,year,venue,externalIds,abstract'})
+        if data:
+            for p in data.get('data', []) or []:
+                ext = p.get('externalIds') or {}
+                papers.append(Citation(
+                    source_id=p.get('paperId', ''),
+                    title=p.get('title', ''),
+                    authors=[a.get('name', '') for a in (p.get('authors') or [])],
+                    year=p.get('year'),
+                    venue=p.get('venue', ''),
+                    doi=ext.get('DOI', ''),
+                    url=ext.get('ArXiv', ''),
+                    abstract=p.get('abstract', ''),
+                    verified=True,
+                ))
+        result = PaperSearchResult(query=query, papers=papers)
+        write_yaml_model(cache_fname, result)
+        return result
+
+    def validate_citations(self, latex: str, bibtex: str) -> CitationValidation:
+        """校验 LaTeX 中每个 \\cite 是否有对应 bibtex 条目。"""
+        cite_keys = set()
+        for grp in re.findall(r'\\cite\{([^}]+)\}', latex or ''):
+            for k in grp.split(','):
+                k = k.strip()
+                if k:
+                    cite_keys.add(k)
+        bib_keys = set(
+            m.strip() for m in re.findall(r'@\w+\s*\{\s*([^,]+)\s*,', bibtex or '')
+        )
+        missing = sorted(cite_keys - bib_keys)
+        unused = sorted(bib_keys - cite_keys)
+        valid = not missing
+        issues: List[str] = []
+        if missing:
+            issues.append(f'缺失引用：{", ".join(missing)}')
+        if len(cite_keys) == 0 and bibtex.strip():
+            issues.append('LaTeX 中未发现任何 \\cite')
+        return CitationValidation(
+            valid=valid, missing_citations=missing,
+            unused_citations=unused, issues=issues,
         )
