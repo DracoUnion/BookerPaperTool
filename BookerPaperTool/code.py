@@ -80,7 +80,7 @@ class CodeOrchestrator:
             return paper
         if path.isfile(self.args.fname) \
                 and extname(self.args.fname) in ['tex', 'md', 'txt']:
-            paper = open(self.args.fname, encoding='utf8').read()
+            paper = open(self.args.fname, encoding='utf8', errors='ignore').read()
             shutil.copy(self.args.fname, paper_fname)
             return paper
         raise ValueError('请提供 MD/TEX/TXT 文件或 ARXIV ID（arxiv:\\d+\\.\\d+）')
@@ -146,7 +146,7 @@ class CodeOrchestrator:
             la_fname = path.join(self.out, la_fname)
             if path.isfile(la_fname):
                 logic_anls_dict[fname] = open(
-                    la_fname, encoding='utf8').read()
+                    la_fname, encoding='utf8', errors='ignore').read()
                 continue
 
             dir_ = path.dirname(la_fname)
@@ -178,7 +178,7 @@ class CodeOrchestrator:
             code_fname = path.join(self.out, fname)
             if path.isfile(code_fname):
                 code_dict[fname] = open(
-                    code_fname, encoding='utf8').read()
+                    code_fname, encoding='utf8', errors='ignore').read()
                 continue
 
             dir_ = path.dirname(code_fname)
