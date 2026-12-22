@@ -671,3 +671,32 @@ Schema：
 {bib}
 [/content]
 '''.strip()
+
+ALIGN_CITATIONS_PMT = '''
+你是一名 LaTeX 引文对齐编辑。给定论文 LaTeX 正文（含 \\cite 引用）与一份真实参考文献清单，
+把正文中每个 \\cite 改写为"真实参考文献清单"中最匹配的一项的 key；无真实对应的引用删除，不得保留编造的 key。
+
+要求：
+- 只使用清单中出现的 key，不得新增或改写 key。
+- 依据正文上下文（该引用所支撑的论断）与参考文献标题判断"指的是哪篇真实文献"。
+- 其余正文内容保持不变，仅改动 \\cite{{...}} 部分。
+
+{_JSON_OUT}
+
+Schema：
+{{
+  "aligned_tex": "对齐后的 LaTeX 全文",
+  "mapping": {{"原key": "真实key"}},
+  "dropped": ["被删除的无对应key"]
+}}
+
+## LaTeX 正文
+[content]
+{tex}
+[/content]
+
+## 真实参考文献清单（key: 标题）
+[content]
+{real_refs}
+[/content]
+'''.strip()

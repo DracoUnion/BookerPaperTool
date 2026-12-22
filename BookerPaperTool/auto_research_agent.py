@@ -33,7 +33,7 @@ from .auto_research_pmt import (  # noqa: F401, F403
     ITERATIVE_REFINE_PMT,
     RESULT_ANALYSIS_PMT, RESEARCH_DECISION_PMT,
     PAPER_OUTLINE_PMT, PAPER_DRAFT_PMT, PEER_REVIEW_PMT, PAPER_REVISION_PMT,
-    QUALITY_GATE_PMT, KNOWLEDGE_ARCHIVE_PMT, EXPORT_PUBLISH_PMT, CITATION_VERIFY_PMT,
+    QUALITY_GATE_PMT, KNOWLEDGE_ARCHIVE_PMT, EXPORT_PUBLISH_PMT, CITATION_VERIFY_PMT, ALIGN_CITATIONS_PMT,
 )
 
 logger = logging.getLogger(__name__)
@@ -481,13 +481,13 @@ class AutoResearchAgent:
             unused_citations=unused, issues=issues,
         )
 
-    def build_references_bib(self, citations: List[Citation]) -> str:
-        """把真实 Citation 元数据确定性拼成 BibTeX 条目（不经 LLM）。
+    def _bib_entries(self, citations: List[Citation]) -> List:
+        """去重并为每条真实 Citation 分配 BibTeX key（冲突追加序号）。
 
-        每条一个 @article/@misc 条目；key 优先「作者姓氏(小写)+年份」，冲突
-        追加序号；按 (source_id 或 title) 去重。无 venue 时用 @misc。
+        返回 [(key, Citation), ...]，是 key 的唯一来源——build_references_bib
+        与 real_refs_lines 都基于它，保证 .bib 与对齐清单里的 key 永远一致。
         """
-        entries: List[str] = []
+        out: List = []
         used_keys: set = set()
         seen: set = set()
         for c in citations or []:
@@ -504,6 +504,16 @@ class AutoResearchAgent:
                 key = f'{base}{n}'
                 n += 1
             used_keys.add(key)
+            out.append((key, c))
+        return out
+
+    def build_references_bib(self, citations: List[Citation]) -> str:
+        """把真实 Citation 元数据确定性拼成 BibTeX 条目（不经 LLM）。
+
+        每条一个 @article/@misc 条目；无 venue 时用 @misc。key 由 _bib_entries 统一分配。
+        """
+        entries: List[str] = []
+        for key, c in self._bib_entries(citations):
             etype = 'article' if c.venue else 'misc'
             lines = [f'@{etype}{{{key},']
             if c.title:
@@ -523,6 +533,21 @@ class AutoResearchAgent:
             lines.append('}')
             entries.append('\n'.join(lines))
         return '\n\n'.join(entries)
+
+    def real_refs_lines(self, citations: List[Citation]) -> str:
+        """把真实 Citation 格式化为「key: 标题 (年份)」清单，供 LLM 对齐正文 \\cite。"""
+        lines: List[str] = []
+        for key, c in self._bib_entries(citations):
+            lines.append(f'{key}: {c.title} ({c.year or ""})')
+        return '\n'.join(lines)
+
+    def align_citations(self, tex: str = '', real_refs: str = ''
+                        ) -> CitationsAlignedOutput:
+        """把正文 \\cite 对齐到真实参考文献 key（语义匹配；无对应则删除）。"""
+        return self._call(
+            ALIGN_CITATIONS_PMT, CitationsAlignedOutput, 'align_citations',
+            tex=tex, real_refs=real_refs,
+        )
 
     @staticmethod
     def _bib_key(c: Citation) -> str:

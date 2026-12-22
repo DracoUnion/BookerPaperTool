@@ -285,6 +285,13 @@ class ExportPublishOutput(StageResult):
     manifest: Dict[str, Any] = Field(default_factory=dict, description="交付清单")
 
 
+class CitationsAlignedOutput(StageResult):
+    """引文对齐结果：正文 \\cite 重写到真实参考文献 key。"""
+    aligned_tex: str = Field("", description="对齐 \\cite 到真实 key 后的 LaTeX 全文")
+    mapping: Dict[str, str] = Field(default_factory=dict, description="原key -> 真实key 映射")
+    dropped: List[str] = Field(default_factory=list, description="无真实对应、被删除的 key")
+
+
 class CitationVerifyOutput(StageResult):
     """Stage 23: CITATION_VERIFY 引用验证。"""
     verified_citations: List[str] = Field(default_factory=list, description="验证通过的引用")

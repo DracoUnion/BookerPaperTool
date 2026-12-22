@@ -94,6 +94,11 @@ def _fake_call(self, pmt, out_model, cache_tag, *, max_tokens=None, **kw):
             deliverables_dir='deliverables', manifest={})
     if name == 'CitationVerifyOutput':
         return out_model(stage='CITATION_VERIFY', status='done', verified_citations=[], removed_citations=[], verification_report='ok')
+    if name == 'CitationsAlignedOutput':
+        # 正文 LLM key(smith2020) 对齐到真实 key（canned 真实文献的 _bib_key = author2020）
+        return out_model(stage='ALIGN', status='done',
+                         aligned_tex='\\documentclass{article}\n\\begin{document}\\cite{author2020}\\end{document}',
+                         mapping={'smith2020': 'author2020'}, dropped=[])
     return out_model(stage='UNKNOWN', status='done')
 
 
@@ -162,6 +167,11 @@ class TestOfflinePipeline(unittest.TestCase):
         self.assertIn('Canned Real Paper A', bib_text, 'references.bib 未包含真实 arXiv 文献')
         self.assertIn('2001.00001', bib_text, 'references.bib 未包含真实 source_id')
         self.assertNotIn('smith2020', bib_text, 'references.bib 仍为 LLM 编造内容')
+        # 正文 \cite 已对齐到真实 key：paper.tex 含真实 key(author2020)，不含 LLM key(smith2020)
+        with open(os.path.join(deliv, 'paper.tex'), encoding='utf-8') as f:
+            tex_text = f.read()
+        self.assertIn('author2020', tex_text, 'paper.tex 的 \\cite 未对齐到真实 key')
+        self.assertNotIn('smith2020', tex_text, 'paper.tex 仍残留 LLM 编造的 \\cite key')
         paper_final = os.path.join(deliv, 'paper_final.md')
         self.assertTrue(os.path.isfile(paper_final), '缺少 paper_final.md')
         with open(paper_final, encoding='utf-8') as f:

@@ -485,6 +485,14 @@ class AutoResearchOrchestrator:
         if real_cits:
             res.references_bib = self.agent.build_references_bib(real_cits)
             logger.info('Stage 22 用 %d 条真实文献组装 references.bib', len(real_cits))
+            # 将正文 \cite 对齐到真实 key（LLM 语义匹配；无真实对应的引用删除）
+            if res.paper_tex:
+                aligned = self.agent.align_citations(
+                    res.paper_tex, self.agent.real_refs_lines(real_cits))
+                if aligned.aligned_tex:
+                    res.paper_tex = aligned.aligned_tex
+                    logger.info('Stage 22 正文 \\cite 已对齐到真实 key（映射 %d 项，删除 %d 项）',
+                                len(aligned.mapping), len(aligned.dropped))
         # 打包 deliverables 目录
         deliverables = path.join(self.pj_dir, 'deliverables')
         os.makedirs(deliverables, exist_ok=True)
