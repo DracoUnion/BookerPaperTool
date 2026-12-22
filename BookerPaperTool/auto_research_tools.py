@@ -2,15 +2,11 @@ import json
 import json_repair
 import logging
 import os
-import io
-import csv
-import datetime
 import re
-import sys
 import subprocess
+import sys
 import hashlib
-import shutil
-import xml.etree.ElementTree as ET
+import datetime
 from os import path
 from typing import List, Optional, Dict, Any, Callable, Type
 
@@ -21,43 +17,41 @@ from .util import (
 from .openai import *
 from .auto_research_models import *
 from .auto_research_pmt import (
-    AUTO_RESEARCH_ROUND_PROMPT, _JSON_OUT,
-    OPTIMIZE_PROMPT_PMT, TRANSLATE_PROMPT_PMT, POLISH_PROMPT_PMT,
-    DEAI_PROMPT_PMT, LOGIC_CHECK_PROMPT_PMT, STYLE_DNA_PROMPT_PMT,
-    WRITE_ABSTRACT_PROMPT_PMT, WRITE_INTRO_PROMPT_PMT, WRITE_LITREVIEW_PROMPT_PMT,
-    PLAN_PAPER_PROMPT_PMT, WRITE_SECTION_PROMPT_PMT, REVERSE_OUTLINE_PROMPT_PMT,
-    WRITE_PAPER_CHAPTER_PROMPT_PMT,
-    REVIEW_PAPER_PROMPT_PMT, CLASSIFY_ISSUES_PROMPT_PMT, RATE_MATURITY_PROMPT_PMT,
-    WRITE_REBUTTAL_PROMPT_PMT, DETECT_AIGC_PROMPT_PMT, AUDIT_CITATIONS_PROMPT_PMT,
-    DETECT_FRAUD_PROMPT_PMT, BUILD_OUTLINE_PROMPT_PMT, WRITE_CHAPTER_PROMPT_PMT,
-    PLAN_DEFENSE_PROMPT_PMT, ANALYZE_MODELING_PROMPT_PMT, FORMULATE_MODEL_PROMPT_PMT,
-    GENERATE_MODEL_CODE_PROMPT_PMT, AI_FIGURE_PROMPT_PMT, FORMAT_TEX_VENUE_PROMPT_PMT,
-    GENERATE_EXPERIMENT_CODE_PROMPT_PMT, VERIFY_RESULT_CONSISTENCY_PROMPT_PMT,
+    _JSON_OUT,
+    TOPIC_INIT_PMT, PROBLEM_DECOMPOSE_PMT,
+    SEARCH_STRATEGY_PMT, LITERATURE_COLLECT_PMT, LITERATURE_SCREEN_PMT, KNOWLEDGE_EXTRACT_PMT,
+    SYNTHESIS_PMT, HYPOTHESIS_GEN_PMT,
+    EXPERIMENT_DESIGN_PMT, CODE_GENERATION_PMT, RESOURCE_PLANNING_PMT,
+    EXPERIMENT_RUN_PMT, ITERATIVE_REFINE_PMT,
+    RESULT_ANALYSIS_PMT, RESEARCH_DECISION_PMT,
+    PAPER_OUTLINE_PMT, PAPER_DRAFT_PMT, PEER_REVIEW_PMT, PAPER_REVISION_PMT,
+    QUALITY_GATE_PMT, KNOWLEDGE_ARCHIVE_PMT, EXPORT_PUBLISH_PMT, CITATION_VERIFY_PMT,
 )
-from .code_pmt import (
-    PLAN_PMT, FLIST_PMT, TASKS_PMT, CFG_PMT, ANLS_PMT, CODE_PMT,
-)
-from .code_models import FListResult, TasksResult
 
 logger = logging.getLogger(__name__)
 
-_ARXIV_NS = {'a': 'http://www.w3.org/2005/Atom'}
-STAGE_ORDER = [
-    'PROJECT_INIT', 'LITERATURE', 'GAP', 'HYPOTHESIS', 'EXPERIMENT_PLAN',
-    'APPROVAL', 'EXPERIMENT_CODE', 'CODE_VERIFY', 'RUN_EXPERIMENT',
-    'RESULT_CONFIRM', 'WRITING', 'INTERNAL_REVIEW', 'SUBMISSION_PACKAGE',
-]
+# 23 阶段序号 -> 阶段名映射（与 AutoResearchClaw 一致）
+STAGE_NAMES = {
+    1: "TOPIC_INIT", 2: "PROBLEM_DECOMPOSE",
+    3: "SEARCH_STRATEGY", 4: "LITERATURE_COLLECT", 5: "LITERATURE_SCREEN", 6: "KNOWLEDGE_EXTRACT",
+    7: "SYNTHESIS", 8: "HYPOTHESIS_GEN",
+    9: "EXPERIMENT_DESIGN", 10: "CODE_GENERATION", 11: "RESOURCE_PLANNING",
+    12: "EXPERIMENT_RUN", 13: "ITERATIVE_REFINE",
+    14: "RESULT_ANALYSIS", 15: "RESEARCH_DECISION",
+    16: "PAPER_OUTLINE", 17: "PAPER_DRAFT", 18: "PEER_REVIEW", 19: "PAPER_REVISION",
+    20: "QUALITY_GATE", 21: "KNOWLEDGE_ARCHIVE", 22: "EXPORT_PUBLISH", 23: "CITATION_VERIFY",
+}
+
+# 非关键阶段：失败时可跳过，不中断整个流水线
+NONCRITICAL_STAGES = {21}  # KNOWLEDGE_ARCHIVE
+
+MAX_DECISION_PIVOTS = 2
 
 
 class AutoResearchTools(ToolsMixin):
-    """合规科研自动化流水线工具集。
-
-    所有工具方法默认返回可直接序列化为 JSON 的对象（dict 或 Pydantic 模型），
-    供 tool-call 循环回填给大模型。检索类工具带文件缓存；副作用类工具不缓存。
-    """
+    """端到端论文生产工具集（23 阶段，融合 AutoResearchClaw 流程）。"""
 
     def __init__(self, args):
-        """初始化工具集：保存参数、配置 OpenAI、创建项目工作区目录。"""
         super(ToolsMixin, self).__init__()
         self.llm = OpenAIClient.from_args(args)
         self.args = args
@@ -68,17 +62,18 @@ class AutoResearchTools(ToolsMixin):
         self.retry = getattr(args, 'retry', 3)
         self.temperature = getattr(args, 'temp', 0.0)
         self.max_tokens = getattr(args, 'max_tokens', 4000)
+        # 论文长度（命令行传入，默认 AutoResearchClaw 原值）
+        self.paper_min_words = getattr(args, 'paper_min_words', 5000)
+        self.paper_max_words = getattr(args, 'paper_max_words', 6500)
 
     # ── 内部辅助（LLM 生成式工具共用） ──────────────────────────
 
     def _render(self, pmt: str, **kw) -> str:
-        """渲染提示词；统一注入 _JSON_OUT 输出格式段。"""
         kw.setdefault('_JSON_OUT', _JSON_OUT)
         return pmt.format(**kw)
 
     @staticmethod
     def _parse_to(model: Type[BaseModel]) -> Callable:
-        """构造解析回调：去掉 ``` 围栏后按 pydantic 模型解析。"""
         def f(s: str) -> BaseModel:
             t = s.strip()
             if t.startswith('```'):
@@ -88,11 +83,6 @@ class AutoResearchTools(ToolsMixin):
 
     def _call_llm(self, pmt: str, out_model: Type[BaseModel], *,
                   max_tokens: Optional[int] = None, **kw) -> BaseModel:
-        """调用 LLM 生成结构化结果，带文件缓存与 AI 标记。
-
-        max_tokens：输出 token 上限覆盖；缺省用 self.max_tokens（可能为 None，
-        由模型默认决定）。
-        """
         user = self._render(pmt, **kw)
         cache_fname = path.join(
             self.pj_dir, f't_{out_model.__name__.lower()}_{gen_objs_md5(user)}.yaml')
@@ -108,1610 +98,587 @@ class AutoResearchTools(ToolsMixin):
         write_yaml_model(cache_fname, res)
         return res
 
-    # ── 内部辅助 ────────────────────────────────────────────────
+    # ── 阶段目录与状态持久化 ───────────────────────────────────
 
-    def _cache_fname(self, prefix: str, *objs) -> str:
-        return path.join(self.pj_dir, f'{prefix}_{gen_objs_md5(*objs)}.yaml')
+    def _stage_dir(self, stage_num: int) -> str:
+        name = STAGE_NAMES.get(stage_num, f'STAGE_{stage_num}')
+        return path.join(self.pj_dir, f'stage-{stage_num:02d}_{name.lower()}')
 
-    def _load_state(self) -> PipelineState:
-        state = read_yaml_model(path.join(self.pj_dir, 'pipeline_state.yaml'),
-                                PipelineState)
-        if state:
-            return state
-        return PipelineState(project_id=self.project_id, stage='PROJECT_INIT')
+    def _stage_output_path(self, stage_num: int) -> str:
+        return path.join(self._stage_dir(stage_num), 'output.json')
 
-    def _save_state(self, state: PipelineState) -> None:
-        write_yaml_model(path.join(self.pj_dir, 'pipeline_state.yaml'), state)
+    def _save_stage_output(self, stage_num: int, output: Any) -> None:
+        d = self._stage_dir(stage_num)
+        os.makedirs(d, exist_ok=True)
+        write_text(self._stage_output_path(stage_num), json_dump_model(output))
+        # 同时保存一份人类可读的 markdown 摘要（如有 full_md / revised_md 等）
+        md_fields = ['full_md', 'revised_md', 'outline_md', 'paper_tex', 'references_bib']
+        for fld in md_fields:
+            val = getattr(output, fld, None) if hasattr(output, fld) else None
+            if val and isinstance(val, str) and val.strip():
+                write_text(path.join(d, f'{fld}.md' if fld != 'paper_tex' else 'paper.tex'), val)
 
-    def _list_workspace_text_files(self) -> List[str]:
-        return [
-            path.join(self.pj_dir, f)
-            for root, _, fnames in os.walk(self.pj_dir)
-            for f in fnames
-            if f.endswith(('.md', '.txt', '.json', '.yaml', '.bib', '.tex'))
-            and not f.startswith('history')
-        ]
-
-    # ── 1. 文献检索（真实 API，带缓存） ──────────────────────────
-
-    def tool_arxiv_search(self, query: str, max_results: int = 10) -> PaperSearchResult:
-        """检索 arXiv（整合自 arxiv-server 的 search 工具），按最新提交日期排序，
-        返回论文标题/摘要/作者/年份/分类/链接。不得编造引用。
-
-        为兼顾“最新优先”与稳定性：检索限定在最近 36 个月的 submittedDate 窗口内
-        （窗口内按提交日期倒序），避免全库日期排序过慢；遇 429 限流时优雅降级为
-        空结果并告警（快速重试无法缓解限流冷却）。"""
-        cache_fname = self._cache_fname('arxiv_search', query, max_results)
-        r = read_yaml_model(cache_fname, PaperSearchResult)
-        if r:
-            return r
-        max_results = max(1, min(int(max_results or 10), 100))
-        from urllib.parse import quote
-        end = datetime.date.today()
-        start = end.replace(year=end.year - 3)
-        window = f'{start:%Y%m%d}0000 TO {end:%Y%m%d}2359'
-        search_query = f'all:{query} AND submittedDate:[{window}]'
-        url = ('http://export.arxiv.org/api/query?'
-               f'search_query={quote(search_query)}'
-               f'&start=0&max_results={max_results}'
-               '&sortBy=submittedDate&sortOrder=descending')
-        papers: List[Citation] = []
+    def _load_stage_output(self, stage_num: int, model: Type[BaseModel]) -> Optional[Any]:
+        fpath = self._stage_output_path(stage_num)
+        if not path.isfile(fpath):
+            return None
         try:
-            resp = request_retry('GET', url, retry=3, timeout=60)
-            if resp.status_code == 429:
-                logger.warning('arXiv 检索限流(429)；已返回空结果，请稍后重试。')
-            elif resp.status_code == 200:
-                root = ET.fromstring(resp.text)
-                for entry in root.findall('a:entry', _ARXIV_NS):
-                    eid = entry.findtext('a:id', default='', namespaces=_ARXIV_NS)
-                    aid = eid.split('/abs/')[-1]
-                    title = ' '.join(
-                        entry.findtext('a:title', default='',
-                                       namespaces=_ARXIV_NS).split())
-                    abstract = ' '.join(
-                        entry.findtext('a:summary', default='',
-                                       namespaces=_ARXIV_NS).split())
-                    published = entry.findtext('a:published', default='',
-                                               namespaces=_ARXIV_NS)
-                    year = int(published[:4]) \
-                        if published and published[:4].isdigit() else None
-                    authors = [
-                        a.findtext('a:name', default='', namespaces=_ARXIV_NS)
-                        for a in entry.findall('a:author', _ARXIV_NS)
-                    ]
-                    cats = [
-                        c.attrib.get('term', '')
-                        for c in entry.findall('a:category', _ARXIV_NS)
-                    ]
-                    papers.append(Citation(
-                        source_id=aid, title=title, authors=authors, year=year,
-                        venue='arXiv', url=f'https://arxiv.org/abs/{aid}',
-                        abstract=abstract, categories=cats, verified=True,
-                    ))
-            else:
-                logger.warning('arXiv 检索返回 %s', resp.status_code)
-        except Exception as ex:
-            logger.warning('arXiv 检索(arxiv-server) 失败：%s', ex)
-        result = PaperSearchResult(query=query, papers=papers)
-        write_yaml_model(cache_fname, result)
-        return result
-
-    def tool_arxiv_get(self, url: str) -> ArxivContent:
-        """获取 arXiv 论文全文（整合自 arxiv-server 的 get 工具，经 r.jina.ai reader
-        抓取为 Markdown 文本）。url 可为完整 abs 链接（https://arxiv.org/abs/...）
-        或纯 arXiv ID（如 2301.03762），用于精读论文正文、方法与实验细节。"""
-        normalized = (url or '').strip()
-        if normalized and not normalized.lower().startswith('http'):
-            normalized = f'https://arxiv.org/abs/{normalized}'
-        cache_fname = self._cache_fname('arxiv_get', normalized)
-        r = read_yaml_model(cache_fname, ArxivContent)
-        if r:
-            return r
-        m = re.search(r'arxiv\.org/(?:abs|html|pdf)/([A-Za-z0-9.\-/]+)', normalized)
-        aid = m.group(1) if m else normalized
-        content, source = '', ''
-        # 1) 首选 r.jina.ai reader（arxiv-server get 的原始方式，转 Markdown 全文）
-        if normalized:
-            try:
-                resp = request_retry('GET', 'https://r.jina.ai/' + normalized,
-                                     retry=1, timeout=45)
-                if resp.status_code == 200 and (resp.text or '').strip():
-                    content, source = (resp.text or '').strip(), 'r.jina.ai'
-                else:
-                    logger.warning('arXiv 全文(r.jina.ai) 返回 %s，改用 arXiv 官方页面。',
-                                   resp.status_code)
-            except Exception as ex:
-                logger.warning('arXiv 全文(r.jina.ai) 获取失败：%s，改用 arXiv 官方页面。', ex)
-        # 2) 回退 arXiv 官方 HTML 全文页，再回退 abs 摘要页（可达性通常优于第三方 reader）
-        if not content and aid:
-            for u, tag in ((f'https://arxiv.org/html/{aid}', 'arxiv.org/html'),
-                          (f'https://arxiv.org/abs/{aid}', 'arxiv.org/abs')):
-                try:
-                    resp = request_retry('GET', u, retry=2, timeout=30)
-                    if resp.status_code == 200:
-                        content = self._strip_html(resp.text)
-                        if content:
-                            source = tag
-                            break
-                except Exception as ex:
-                    logger.warning('arXiv 全文(%s) 获取失败：%s', tag, ex)
-        result = ArxivContent(url=normalized, source=source,
-                              content=content, chars=len(content))
-        write_yaml_model(cache_fname, result)
-        return result
-
-    @staticmethod
-    def _strip_html(html: str) -> str:
-        """极简单的 HTML→纯文本：去 script/style/head 与标签、还原常见实体、折叠空白。"""
-        text = re.sub(r'(?is)<(script|style|head)[^>]*>.*?</\1>', '', html or '')
-        text = re.sub(r'(?is)<br\s*/?>', '\n', text)
-        text = re.sub(r'(?is)</(p|div|li|h[1-6]|tr|pre|blockquote|figcaption)>', '\n', text)
-        text = re.sub(r'(?is)<[^>]+>', '', text)
-        for ent, rep in (('&amp;', '&'), ('&lt;', '<'), ('&gt;', '>'),
-                         ('&quot;', '"'), ('&#39;', "'"), ('&nbsp;', ' ')):
-            text = text.replace(ent, rep)
-        text = re.sub(r'[ \t]+', ' ', text)
-        text = re.sub(r'\n\s*\n+', '\n\n', text)
-        return text.strip()
-
-    def _s2_headers(self) -> Dict[str, str]:
-        """可选 Semantic Scholar API key（环境变量 S2_API_KEY），提高限流额度。"""
-        key = os.environ.get('S2_API_KEY', '').strip()
-        return {'x-api-key': key} if key else {}
-
-    def _s2_request(self, url: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        try:
-            resp = request_retry('GET', url, params=params,
-                                 headers=self._s2_headers(), timeout=30)
-            if resp.status_code == 429:
-                logger.warning('Semantic Scholar 限流(429)；可用环境变量 '
-                               'S2_API_KEY 提高额度。返回空结果。')
-                return None
-            return resp.json()
-        except Exception as ex:
-            logger.warning('Semantic Scholar 请求失败：%s', ex)
+            data = json.loads(read_text(fpath) or '{}')
+            return model.model_validate(data)
+        except Exception:
             return None
 
-    def tool_search_semantic_scholar(self, query: str, limit: int = 10) -> PaperSearchResult:
-        """检索 Semantic Scholar（真实 API），返回论文元数据。"""
-        cache_fname = self._cache_fname('s2', query, limit)
-        r = read_yaml_model(cache_fname, PaperSearchResult)
-        if r:
-            return r
-        limit = max(1, min(int(limit or 10), 100))
-        papers: List[Citation] = []
-        data = self._s2_request(
-            'https://api.semanticscholar.org/graph/v1/paper/search',
-            {'query': query, 'limit': limit,
-             'fields': 'title,authors,year,venue,externalIds,abstract'})
-        if data:
-            for p in data.get('data', []) or []:
-                ext = p.get('externalIds') or {}
-                papers.append(Citation(
-                    source_id=p.get('paperId', ''),
-                    title=p.get('title', ''),
-                    authors=[a.get('name', '') for a in (p.get('authors') or [])],
-                    year=p.get('year'),
-                    venue=p.get('venue', ''),
-                    doi=ext.get('DOI', ''),
-                    url=ext.get('ArXiv', ''),
-                    abstract=p.get('abstract', ''),
-                    verified=True,
-                ))
-        result = PaperSearchResult(query=query, papers=papers)
-        write_yaml_model(cache_fname, result)
-        return result
-
-    def tool_get_citation_graph(self, paper_id: str, direction: str = 'citations',
-                                limit: int = 10) -> CitationGraphResult:
-        """查一篇论文的施引（citations）或被引（references，即该文引用的文献）。"""
-        normalized = direction.lower()
-        if normalized in ('in', 'backward', 'back', 'references', 'ref'):
-            normalized = 'references'
-        else:
-            normalized = 'citations'
-        cache_fname = self._cache_fname('cite', paper_id, normalized, limit)
-        r = read_yaml_model(cache_fname, CitationGraphResult)
-        if r:
-            return r
-        limit = max(1, min(int(limit or 10), 100))
-        papers: List[Citation] = []
-        data = self._s2_request(
-            f'https://api.semanticscholar.org/graph/v1/paper/{paper_id}/{normalized}',
-            {'limit': limit, 'fields': 'title,authors,year,venue,externalIds'})
-        if data:
-            for it in data.get('data', []) or []:
-                p = it.get('citingPaper') or it.get('citedPaper') or it
-                ext = p.get('externalIds') or {}
-                papers.append(Citation(
-                    source_id=p.get('paperId', ''),
-                    title=p.get('title', ''),
-                    authors=[a.get('name', '') for a in (p.get('authors') or [])],
-                    year=p.get('year'),
-                    venue=p.get('venue', ''),
-                    url=ext.get('ArXiv', ''),
-                    verified=True,
-                ))
-        result = CitationGraphResult(
-            paper_id=paper_id, direction=normalized, papers=papers)
-        write_yaml_model(cache_fname, result)
-        return result
-
-    # ── 2. 知识检索（本地朴素检索，带缓存） ──────────────────────
-
-    def tool_retrieve_knowledge(self, query: str, top_k: int = 5) -> KnowledgeResult:
-        """在工作区保存的文本中检索与 query 相关的片段（词袋相关度）。"""
-        cache_fname = self._cache_fname('know', query, top_k)
-        r = read_yaml_model(cache_fname, KnowledgeResult)
-        if r:
-            return r
-        top_k = max(1, int(top_k or 5))
-        tokens = set(re.findall(r'[\u4e00-\u9fff]|[a-zA-Z0-9]{2,}', query))
-        scored: List[KnowledgeHit] = []
-        for fname in self._list_workspace_text_files():
-            try:
-                content = read_text(fname)
-            except Exception:
-                continue
-            rel = path.relpath(fname, self.pj_dir)
-            for para in content.splitlines():
-                para = para.strip()
-                if not para or len(para) < 6:
-                    continue
-                ptoks = set(re.findall(r'[\u4e00-\u9fff]|[a-zA-Z0-9]{2,}', para))
-                inter = len(tokens & ptoks)
-                if inter > 0:
-                    score = inter / max(1, len(tokens))
-                    if score >= 0.33:
-                        scored.append(KnowledgeHit(
-                            source=rel, score=round(score, 3), snippet=para[:300]))
-        scored.sort(key=lambda h: h.score, reverse=True)
-        result = KnowledgeResult(query=query, hits=scored[:top_k])
-        write_yaml_model(cache_fname, result)
-        return result
-
-    # ── 3. 假设卡 ────────────────────────────────────────────────
-
-    def _next_hyp_id(self) -> str:
-        hyp_fname = path.join(self.pj_dir, 'hypotheses.yaml')
-        hyps = read_yaml_model(hyp_fname, None) or []
-        return f'hyp_{len(hyps) + 1:03d}'
-
-    def tool_create_hypothesis_card(
-        self, question: str, prediction: str,
-        baselines: Optional[List[str]] = None,
-        metrics: Optional[List[str]] = None,
-        risks: Optional[List[str]] = None,
-        contribution: str = '',
-        references: Optional[List[str]] = None,
-    ) -> HypothesisCard:
-        """生成并保存一条候选假设卡（研究问题需可检验、基线/指标/风险齐全）。"""
-        card = HypothesisCard(
-            id=self._next_hyp_id(),
-            question=question,
-            prediction=prediction,
-            baselines=baselines or [],
-            metrics=metrics or [],
-            risks=risks or [],
-            contribution=contribution,
-            references=references or [],
-        )
-        hyp_fname = path.join(self.pj_dir, 'hypotheses.yaml')
-        hyps = read_yaml_model(hyp_fname, None) or []
-        hyps = [h.dict() if hasattr(h, 'dict') else h for h in hyps]
-        hyps.append(card.model_dump())
-        write_yaml_model(hyp_fname, hyps)
-        return card
-
-    # ── 4. 沙箱执行 ─────────────────────────────────────────────
-
-    def _run_log_fname(self, run_id: str) -> str:
-        """一次沙箱运行的原始日志保存路径。"""
-        return path.join(self.pj_dir, 'logs', f'{run_id}.log')
-
-    def tool_run_in_sandbox(self, command: str, timeout_sec: int = 120,
-                            env: Optional[Dict[str, str]] = None) -> ExperimentRun:
-        """在隔离沙箱目录执行命令，返回日志与退出码，并持久化原始日志。所有实验结果须经此工具。"""
-        sandbox = path.join(self.pj_dir, 'sandbox')
-        os.makedirs(sandbox, exist_ok=True)
-        run_env = os.environ.copy()
-        if env:
-            run_env.update(env)
-        run_id = 'run_' + hashlib.md5(command.encode('utf8')).hexdigest()[:8]
-        logs = ''
-        try:
-            r = subprocess.run(
-                command, shell=True, cwd=sandbox, env=run_env,
-                capture_output=True, text=True,
-                timeout=max(1, int(timeout_sec or 120)),
-            )
-            logs = (r.stdout or '') + (r.stderr or '')
-            status = 'ok' if r.returncode == 0 else 'error'
-            returncode = r.returncode
-        except subprocess.TimeoutExpired as ex:
-            logs = (getattr(ex, 'stdout', b'') or b'').decode('utf8', 'replace') \
-                   + (getattr(ex, 'stderr', b'') or b'').decode('utf8', 'replace') \
-                   + f'\n[超时 {timeout_sec}s]'
-            status = 'timeout'
-            returncode = -1
-        except Exception as ex:
-            logs = f'执行异常：{ex}'
-            status = 'error'
-            returncode = -1
-        # 持久化原始日志，供结果真实性核查与审计。
-        write_text(self._run_log_fname(run_id), logs)
-        return ExperimentRun(
-            run_id=run_id, command=command,
-            logs=logs, returncode=returncode,
-            status=status,
-        )
-
-    # ── 5. git 与实验记录 ───────────────────────────────────────
-
-    def tool_git_commit(self, message: str,
-                        files: Optional[List[str]] = None) -> Dict[str, Any]:
-        """在工作区仓库提交代码版本（保留可复现实验的代码 commit）。"""
-        if not path.isdir(path.join(self.pj_dir, '.git')):
-            subprocess.run(['git', 'init'], cwd=self.pj_dir, capture_output=True)
-        add_cmd = ['git', 'add'] + (files if files else ['-A'])
-        subprocess.run(add_cmd, cwd=self.pj_dir, capture_output=True)
-        r = subprocess.run(['git', 'commit', '-m', message], cwd=self.pj_dir,
-                           capture_output=True, text=True)
-        return {
-            'message': message,
-            'returncode': r.returncode,
-            'output': (r.stdout or '') + (r.stderr or ''),
-        }
-
-    def tool_log_mlflow(self, run_id: str = '',
-                        params: Optional[Dict[str, Any]] = None,
-                        metrics: Optional[Dict[str, Any]] = None,
-                        artifacts: Optional[List[str]] = None) -> ExperimentRun:
-        """记录一次实验运行。反伪造：仅当该 run_id 存在沙箱持久化原始日志时才记录指标，
-        否则标记为 unverified，不进入可引用结果。"""
-        run_id = run_id or 'run_' + hashlib.md5(
-            json_dump_model((params, metrics)).encode('utf8')).hexdigest()[:8]
-        log_fname = self._run_log_fname(run_id)
-        has_real_log = path.isfile(log_fname) and path.getsize(log_fname) > 0
-        entry = ExperimentRun(
-            run_id=run_id, params=params or {},
-            metrics=(metrics or {}) if has_real_log else {},
-            artifacts=artifacts or [],
-            logs=read_text(log_fname) if has_real_log else '',
-            status='logged' if has_real_log else 'unverified',
-        )
-        runs_fname = path.join(self.pj_dir, 'runs.yaml')
-        runs = read_yaml_model(runs_fname, None) or []
-        runs = [r.dict() if hasattr(r, 'dict') else r for r in runs]
-        runs.append(entry.model_dump())
-        write_yaml_model(runs_fname, runs)
-        return entry
-
-    # ── 5.5 实验代码编写与验证 ────────────────────────────────
-
-    def _verifications_fname(self) -> str:
-        return path.join(self.pj_dir, 'verifications.yaml')
-
-    def _find_verification(self, run_id: str) -> Optional[Dict[str, Any]]:
-        """按 run_id 查找最近一次一致性验证记录（用于结果门禁）。"""
-        recs = read_yaml_model(self._verifications_fname(), None) or []
-        for r in recs:
-            if isinstance(r, dict) and r.get('run_id') == run_id:
-                return r
-        return None
-
-    def _record_verification(self, rec: Dict[str, Any]) -> None:
-        """把一次结果一致性验证记录持久化，供结果门禁与审计引用。"""
-        recs = read_yaml_model(self._verifications_fname(), None) or []
-        recs = [r for r in recs
-                if not (isinstance(r, dict) and r.get('run_id') == rec.get('run_id'))]
-        recs.append(rec)
-        write_yaml_model(self._verifications_fname(), recs)
-
-    def _read_run_log(self, run_id: str) -> str:
-        """读取某次沙箱运行的持久化原始日志。"""
-        lf = self._run_log_fname(run_id)
-        if path.isfile(lf):
-            return read_text(lf) or ''
-        return ''
-
-    def tool_generate_experiment_code(
-        self, experiment_plan: str, hypothesis: str = '',
-        data_source: str = '', filename: str = 'experiment.py',
-    ) -> ExperimentCode:
-        """依据实验计划与假设生成实验代码并写入沙箱（后续需用 tool_run_in_sandbox 实跑）。"""
-        code = self._call_llm(GENERATE_EXPERIMENT_CODE_PROMPT_PMT, ExperimentCode,
-                              experiment_plan=experiment_plan, hypothesis=hypothesis,
-                              data_source=data_source)
-        sandbox = path.join(self.pj_dir, 'sandbox')
-        os.makedirs(sandbox, exist_ok=True)
-        fname = (filename or 'experiment.py').strip() or 'experiment.py'
-        if not fname.endswith('.py'):
-            fname += '.py'
-        fpath = path.join(sandbox, path.basename(fname))
-        write_text(fpath, code.code)
-        code.filename = path.basename(fname)
-        code.saved_path = fpath
-        return code
-
-    def tool_verify_experiment_code(self, filename: str = 'experiment.py',
-                                    smoke: bool = True,
-                                    timeout_sec: int = 60) -> ExperimentCodeVerification:
-        """对沙箱内实验代码做语法校验与冒烟运行，确认可运行、可输出指标。"""
-        sandbox = path.join(self.pj_dir, 'sandbox')
-        fpath = path.join(sandbox, path.basename(filename or 'experiment.py'))
-        issues: List[str] = []
-        if not path.isfile(fpath):
-            return ExperimentCodeVerification(
-                valid=False, issues=[f'沙箱中找不到代码文件：{fpath}'])
-        compile_log = ''
-        try:
-            r = subprocess.run(
-                [sys.executable, '-m', 'py_compile', fpath],
-                cwd=sandbox, capture_output=True, text=True, timeout=30,
-            )
-            compile_log = ((r.stdout or '') + (r.stderr or '')).strip()
-        except Exception as ex:
-            compile_log = f'编译检查异常：{ex}'
-        compile_ok = ('Error' not in compile_log and 'Traceback' not in compile_log)
-        if not compile_ok:
-            return ExperimentCodeVerification(
-                valid=False, issues=[f'语法编译未通过：{compile_log[:500]}'],
-                compile_log=compile_log)
-        smoke_log = ''
-        if smoke:
-            try:
-                r2 = subprocess.run(
-                    [sys.executable, path.basename(fpath)], cwd=sandbox,
-                    capture_output=True, text=True,
-                    timeout=max(5, int(timeout_sec or 60)),
-                )
-                smoke_log = ((r2.stdout or '') + (r2.stderr or ''))[:2000]
-                if r2.returncode != 0:
-                    issues.append(
-                        f'冒烟运行失败（退出码 {r2.returncode}）：{smoke_log[:500]}')
-            except subprocess.TimeoutExpired:
-                smoke_log = f'冒烟运行超时（{timeout_sec}s）'
-                issues.append(smoke_log)
-            except Exception as ex:
-                smoke_log = f'冒烟运行异常：{ex}'
-                issues.append(smoke_log)
-        return ExperimentCodeVerification(
-            valid=not issues, issues=issues,
-            compile_log=compile_log, smoke_log=smoke_log)
-
-    def tool_verify_result_consistency(self, claimed_metrics: str,
-                                       run_id: str = '',
-                                       log: str = '') -> ResultConsistencyReport:
-        """核对声称的实验指标与真实运行日志是否一致，防止数据伪造。"""
-        real_log = log or (self._read_run_log(run_id) if run_id else '')
-        if not real_log:
-            rep = ResultConsistencyReport(
-                consistent=False,
-                discrepancies=[
-                    '未找到真实运行日志；请先用 tool_run_in_sandbox 执行实验并传入 run_id'],
-                conclusion='缺少原始日志，无法核对，数据真实性存疑',
-            )
-            if run_id:
-                self._record_verification({
-                    'run_id': run_id, 'consistent': False,
-                    'conclusion': rep.conclusion,
-                    'discrepancies': list(rep.discrepancies),
-                    'evidence': [],
-                })
-            return rep
-        rep = self._call_llm(VERIFY_RESULT_CONSISTENCY_PROMPT_PMT,
-                             ResultConsistencyReport,
-                             claimed_metrics=claimed_metrics, run_log=real_log)
-        if run_id:
-            self._record_verification({
-                'run_id': run_id,
-                'consistent': bool(rep.consistent),
-                'conclusion': rep.conclusion,
-                'discrepancies': list(rep.discrepancies),
-                'evidence': list(rep.evidence),
-            })
-        return rep
-
-    def _result_verified(self, run_id: str) -> bool:
-        """结果门禁辅助：某 run_id 是否已有一次通过的一致性验证记录。"""
-        rec = self._find_verification(run_id)
-        return bool(rec and rec.get('consistent') is True)
-
-    def _writing_gate_ok(self) -> bool:
-        """写作门禁辅助：工作区中是否有内容充实的 paper.md。
-
-        判定：paper.md 存在，去除空白后字数 ≥ MIN_PAPER_CHARS（默认 8000）。
-        用于 tool_update_pipeline_state 的 G5 门禁守卫，防止模型未成稿就标记写作通过。
-        """
-        fname = path.join(self.pj_dir, 'paper.md')
-        if not path.isfile(fname):
-            return False
-        text = read_text(fname) or ''
-        return len(re.sub(r'\s', '', text)) >= getattr(self, '_MIN_PAPER_CHARS', 8000)
-
-    _MIN_PAPER_CHARS = 8000
-
-    _POST_WRITING_STAGES = ('INTERNAL_REVIEW', 'SUBMISSION_PACKAGE')
-
-    def _state_evidence_text(self, ids: List[str], kind: str) -> str:
-        """把已确认的 citations/results 转成可读文本，供自动补写论文使用。"""
-        lines = []
-        if kind == 'citations':
-            pool = read_yaml_model(path.join(self.pj_dir, 'literature_pool.yaml'), None)
-            by_id = {}
-            if isinstance(pool, dict):
-                for p in (pool.get('papers') or []):
-                    if isinstance(p, dict) and p.get('source_id'):
-                        by_id[p['source_id']] = p
-            for cid in ids:
-                meta = by_id.get(cid)
-                lines.append(f'[citation_id={cid}] ' + (
-                    json_dump_model(meta) if meta else '（仅 source_id，无元数据）'))
-        elif kind == 'results':
-            runs = read_yaml_model(path.join(self.pj_dir, 'runs.yaml'), None)
-            by_id = {}
-            if isinstance(runs, list):
-                for r in runs:
-                    if isinstance(r, dict) and r.get('run_id'):
-                        by_id[r['run_id']] = r
-            for rid in ids:
-                meta = by_id.get(rid)
-                lines.append(f'[result_id={rid}] ' + (
-                    json_dump_model(meta) if meta else '（仅 run_id，无指标）'))
-        return '；'.join(lines) or f'（无可读{kind}，请补充已验证{kind}）'
-
-    def _ensure_paper(self) -> bool:
-        """确定性写作守卫：若工作区无内容充实的 paper.md，自动调用 tool_write_paper_full
-        补写全文，不依赖模型自觉调用。返回是否已成稿。
-
-        大纲优先取 paper_plan.yaml（tool_plan_paper 落盘）；citations/results 取
-        systematic state 中已确认的 id，并补充相应元数据。
-        """
-        if self._writing_gate_ok():
-            return True
-        logger.info('未发现合格 paper.md，自动补写论文全文…')
-        state = self._load_state()
-        plan = read_yaml_model(path.join(self.pj_dir, 'paper_plan.yaml'), None)
-        outline = ''
-        title = ''
-        if isinstance(plan, dict):
-            outline = json_dump_model(plan.get('outline') or {})
-            title = plan.get('problem_lock') or plan.get('title') or ''
-        try:
-            self.tool_write_paper_full(
-                outline=outline,
-                citations=self._state_evidence_text(state.citations, 'citations'),
-                results=self._state_evidence_text(state.results, 'results'),
-                evidence=json_dump_model(state.artifacts),
-                title=title,
-            )
-        except Exception as ex:
-            logger.warning('自动补写论文失败：%s', ex)
-            return False
-        ok = self._writing_gate_ok()
-        if ok:
-            logger.info('已自动生成 paper.md（字数达标）')
-        return ok
-
-    # ── 6. 引用校验 / LaTeX ─────────────────────────────────────
-
-    def tool_find_citation(self, sentence: str) -> dict:
-        resp = requests.get(
-            "https://api.openalex.org/works",
-            params={
-                "search.semantic": sentence,
-                "select": "id,title,relevance_score,publication_year,doi",
-                "per-page": 10
-            }
-        )
-        resp.raise_for_status()
-        return resp.json()["results"]
-
-    def tool_validate_citations(self, latex: str, bibtex: str) -> CitationValidation:
-        """校验 LaTeX 中每个 \\\\cite 是否有对应 bibtex 条目。"""
-        cite_keys = set()
-        for grp in re.findall(r'\\cite\{([^}]+)\}', latex or ''):
-            for k in grp.split(','):
-                k = k.strip()
-                if k:
-                    cite_keys.add(k)
-        bib_keys = set(
-            m.strip() for m in re.findall(r'@\w+\s*\{\s*([^,]+)\s*,', bibtex or '')
-        )
-        missing = sorted(cite_keys - bib_keys)
-        unused = sorted(bib_keys - cite_keys)
-        valid = not missing
-        issues = []
-        if missing:
-            issues.append(f'缺失引用：{", ".join(missing)}')
-        if len(cite_keys) == 0 and bibtex.strip():
-            issues.append('LaTeX 中未发现任何 \\\\cite')
-        return CitationValidation(
-            valid=valid, missing_citations=missing,
-            unused_citations=unused, issues=issues,
-        )
-
-    def tool_compile_latex(self, tex_source: str) -> LatexCompileResult:
-        """编译 LaTeX 为 PDF（需已安装 xelatex/pdflatex）。"""
-        latex = shutil.which('xelatex') or shutil.which('pdflatex')
-        if not latex:
-            return LatexCompileResult(
-                success=False, log='未安装 LaTeX（xelatex/pdflatex）')
-        sandbox = path.join(self.pj_dir, 'sandbox')
-        os.makedirs(sandbox, exist_ok=True)
-        write_text(path.join(sandbox, 'main.tex'), tex_source)
-        try:
-            r = subprocess.run(
-                [latex, '-interaction=nonstopmode', '-halt-on-error', 'main.tex'],
-                cwd=sandbox, capture_output=True, text=True, timeout=180,
-            )
-        except subprocess.TimeoutExpired as ex:
-            return LatexCompileResult(
-                success=False, log='LaTeX 编译超时：' +
-                                   ((ex.stdout or b'') + (ex.stderr or b'')).decode('utf8', 'replace'))
-        pdf_path = path.join(sandbox, 'main.pdf')
-        success = path.isfile(pdf_path)
-        return LatexCompileResult(
-            success=success,
-            pdf_path=pdf_path if success else '',
-            log=((r.stdout or '') + (r.stderr or ''))[:8000],
-        )
-
-    # ── 7. 审批 / 状态机 ────────────────────────────────────────
-
-    def tool_request_user_approval(self, stage: str,
-                                   payload: str = '') -> ApprovalResult:
-        """向人类请求阶段门禁/关键决策审批；启用 -y 时自动批准不阻塞。"""
-        if getattr(self.args, 'yes', False):
-            logger.info('[-y] 自动批准阶段门禁：%s', stage)
-            return ApprovalResult(
-                stage=stage, approved=True,
-                comment='-y 自动批准（未经人工确认）',
-                record=f'{stage}_auto_approved')
-        print('\n=== 需要人类审批 ===')
-        print(f'阶段：{stage}')
-        if payload:
-            print(f'说明：{payload}')
-        try:
-            ans = input('[y]批准 / n 拒绝 / 或输入备注文字（视为批准并记录）：> ').strip()
-        except (EOFError, KeyboardInterrupt):
-            return ApprovalResult(
-                stage=stage, approved=False,
-                comment='未收到输入（EOF），默认不批准',
-                record=f'{stage}_denied_eof')
-        low = ans.lower()
-        if low in ('', 'y', 'yes', '1', 'true'):
-            approved, comment = True, ''
-        elif low in ('n', 'no', '0', 'false'):
-            approved, comment = False, ''
-        else:
-            approved, comment = True, ans
-        record = f'{stage}_{"approved" if approved else "denied"}'
-        return ApprovalResult(
-            stage=stage, approved=approved, comment=comment, record=record)
-
-    def tool_update_pipeline_state(
-        self, stage: Optional[str] = None,
-        gates: Optional[Dict[str, bool]] = None,
-        artifacts: Optional[List[str]] = None,
-        citations: Optional[List[str]] = None,
-        results: Optional[List[str]] = None,
-        approvals: Optional[List[str]] = None,
-        next_action: str = '',
-    ) -> PipelineState:
-        """更新流水线状态机，返回完整新状态。每轮收到工具结果后务必调用。
-        反伪造：传入 results 的 run_id 必须已有通过的 tool_verify_result_consistency
-        验证记录，否则拒绝列入已确认结果。
-        确定性成稿：若模型将 stage 前进到 WRITING 之后，或提交 G5=True，但工作区
-        尚无内容充实的 paper.md，则自动调用 tool_write_paper_full 补写全文。"""
-        state = self._load_state()
-        # ── 确定性成稿守卫（先于 stage/gates 更新执行）────────
-        need_paper = False
-        if stage and stage in self._POST_WRITING_STAGES:
-            need_paper = True
-        if gates and gates.get('G5') is True:
-            need_paper = True
-        if need_paper:
-            self._ensure_paper()
-            if not self._writing_gate_ok():
-                # 未成稿：不允许前进到写作之后的阶段，也不允许标记 G5 通过。
-                state.next_action = (
-                    '写作阶段未完成：未发现内容充实的 paper.md。'
-                    '当前无法进入后续阶段或标记 G5 通过。'
-                    '请先调用 tool_write_paper_full 生成完整论文全文'
-                    '（每章≥1500 字、全文≥8000 字），再重试。')
-                if stage and stage in self._POST_WRITING_STAGES:
-                    stage = None  # 留在当前阶段
-        if stage:
-            state.stage = stage
-        if gates:
-            # G5 写作门禁守卫：要求已生成“完整论文全文” paper.md。
-            if gates.get('G5') is True and not self._writing_gate_ok():
-                if 'G5' in gates:
-                    gates = {**gates, 'G5': False}
-            state.gates.update(gates)
-        if artifacts:
-            state.artifacts = list(dict.fromkeys(state.artifacts + artifacts))
-        if citations:
-            state.citations = list(dict.fromkeys(state.citations + citations))
-        if results:
-            rejected = [rid for rid in results if not self._result_verified(rid)]
-            if rejected:
-                state.next_action = (
-                    f'拒绝确认未经验证的结果：{", ".join(rejected)}。'
-                    '必须先 tool_run_in_sandbox 实跑，再调用 tool_verify_result_consistency'
-                    ' 并通过一致性验证，才能将 run_id 加入 results。')
-                results = [rid for rid in results if rid not in rejected]
-            # 反伪造：即使之前已被加入（如旧状态遗留），只要没有通过验证，也从中剔除。
-            state.results = [
-                rid for rid in state.results
-                if self._result_verified(rid)
-            ]
-            state.results = list(dict.fromkeys(state.results + results))
-        if approvals:
-            state.approvals = list(dict.fromkeys(state.approvals + approvals))
-        if next_action:
-            state.next_action = next_action
-        self._save_state(state)
-        return state
-
-    # ══════════════════════════════════════════════════════════
-    # 精选固化工具集（四域）
-    # ══════════════════════════════════════════════════════════
-
-    # ── A. 写作/润色 ───────────────────────────────────────────
-
-    def tool_optimize_prompt(self, raw: str, purpose: str = 'review') -> OptimizedRequest:
-        """把用户模糊的原始需求改写成结构化审稿/写作请求。"""
-        return self._call_llm(OPTIMIZE_PROMPT_PMT, OptimizedRequest,
-                              raw=raw, purpose=purpose)
-
-    def tool_translate_paper(self, text: str, src: str = '中文',
-                             tgt: str = '英文', medium: str = 'latex') -> TranslationResult:
-        """中英互译论文（保留公式/术语/引用，转义 LaTeX 字符）。"""
-        return self._call_llm(TRANSLATE_PROMPT_PMT, TranslationResult,
-                              text=text, src=src, tgt=tgt, medium=medium)
-
-    def tool_polish_paper(self, text: str, mode: str = 'polish') -> PolishResult:
-        """论文润色/缩写/扩写（mode: polish|condense|expand）。"""
-        return self._call_llm(POLISH_PROMPT_PMT, PolishResult, text=text, mode=mode)
-
-    def tool_deai_text(self, text: str, lang: str = '中文') -> DeaiResult:
-        """去 AI 味/人味化（黑名单硬清除 + 句长节奏对齐，含 AI 味得分对比）。"""
-        return self._call_llm(DEAI_PROMPT_PMT, DeaiResult, text=text, lang=lang)
-
-    def tool_check_logic(self, text: str) -> LogicReport:
-        """论文逻辑一致性/校对（高容忍，只报实质问题）。"""
-        return self._call_llm(LOGIC_CHECK_PROMPT_PMT, LogicReport, text=text)
-
-    def tool_style_dna(self, samples: str) -> StyleDna:
-        """从样本文本提取个人写作风格 DNA。"""
-        return self._call_llm(STYLE_DNA_PROMPT_PMT, StyleDna, samples=samples)
-
-    def tool_write_abstract(self, problem: str, approach: str = '',
-                            results: str = '', contribution: str = '') -> Abstract:
-        """写 150~250 词自包含摘要（含一条量化结果）。"""
-        return self._call_llm(WRITE_ABSTRACT_PROMPT_PMT, Abstract,
-                              problem=problem, approach=approach,
-                              results=results, contribution=contribution)
-
-    def tool_write_introduction(self, question: str, gap: str = '',
-                                approach: str = '', contributions: str = '') -> Introduction:
-        """按发布会开场结构逐段写引言，逐句绑定引用/结果。"""
-        return self._call_llm(WRITE_INTRO_PROMPT_PMT, Introduction,
-                              question=question, gap=gap, approach=approach,
-                              contributions=contributions)
-
-    def tool_write_literature_review(self, papers: str,
-                                     question: str = '') -> LitReview:
-        """聚类式文献综述 + 研究空白陈述（只用给定论文，不编造）。"""
-        return self._call_llm(WRITE_LITREVIEW_PROMPT_PMT, LitReview,
-                              papers=papers, question=question)
-
-    def tool_plan_paper(self, question: str, claims: str = '',
-                        experiments: str = '') -> PaperPlan:
-        """论文规划：Claims-Evidence 矩阵、Problem Lock、逐节/图表/引用计划。
-
-        同时把规划结果落盘到 paper_plan.yaml，供写作阶段 tool_write_paper_full
-        自动补写时读取大纲。
-        """
-        plan = self._call_llm(PLAN_PAPER_PROMPT_PMT, PaperPlan,
-                              question=question, claims=claims, experiments=experiments)
-        write_yaml_model(path.join(self.pj_dir, 'paper_plan.yaml'), plan)
-        return plan
-
-    def tool_write_section(self, section_plan: str, evidence: str = '') -> SectionDraft:
-        """按节计划写论文正文（逐句绑定引用/结果，标记 ai_generated）。"""
-        return self._call_llm(WRITE_SECTION_PROMPT_PMT, SectionDraft,
-                              section_plan=section_plan, evidence=evidence)
-
-    def tool_write_paper_full(
-        self, outline: str = '', citations: str = '', results: str = '',
-        evidence: str = '', title: str = '', language: str = '中文',
-        min_chars: int = 1500,
-    ) -> FullPaper:
-        """按大纲逐章生成**完整论文全文**：先写摘要，再逐章写正文（每章满足最低字数），
-        组装为 Markdown 全文，保存为 paper.md 并返回全文模型。
-
-        - outline：章节大纲（可传 PaperPlan JSON，或章节标题 JSON 数组，或每行一章节）。
-        - citations/results/evidence：已验证事实（每句绑定 id，禁止编造）。
-        - title：论文标题（可空，自动取大纲/默认标题）。
-        - language：输出语言，默认中文。
-        - min_chars：每章最低字数，默认 1500。
-        """
-        # 1. 解析大纲 → 章节标题列表
-        chapters = self._parse_outline_titles(outline)
-        if not chapters:
-            chapters = ['引言', '相关工作', '方法', '实验与结果', '讨论', '结论与展望']
-        title = (title or '').strip() or '未命名研究论文'
-        # 2. 摘要
-        abs_ctx = render_prompt(
-            '{title}：{first}。研究动机与相关文献见大纲；核心结果见结果列表。',
-            title=title,
-            first=chapters[0] if chapters else '',
-        )
-        abstract = self._call_llm(WRITE_ABSTRACT_PROMPT_PMT, Abstract,
-                                  max_tokens=4096,
-                                  problem=abs_ctx, approach=outline,
-                                  results=results, contribution=outline)
-        # 3. 逐章写正文（每章独立 LLM 调用，带缓存；大 token 上限防截断）
-        draft_chapters: List[SectionDraft] = []
-        for i, ch in enumerate(chapters, 1):
-            draft = self._call_llm(
-                WRITE_PAPER_CHAPTER_PROMPT_PMT, SectionDraft,
-                max_tokens=8192,
-                chapter=f'第 {i} 章 {ch}',
-                outline=outline or '\n'.join(f'{j}. {c}' for j, c in enumerate(chapters, 1)),
-                citations=citations or '（暂无）',
-                results=results or '（暂无）',
-                evidence=evidence or '（暂无）',
-                min_chars=max(500, int(min_chars or 1500)),
-                language=language or '中文',
-            )
-            draft_chapters.append(SectionDraft(
-                section_title=ch, content=draft.content, ai_generated=True))
-        # 4. 组装全文
-        lines = [f'# {title}', '', '## 摘要', '', abstract.abstract or '', '']
-        for d in draft_chapters:
-            lines += ['## ' + d.section_title, '', d.content, '']
-        full_md = '\n'.join(lines).strip() + '\n'
-        # 5. 保存到项目工作区
-        saved_path = 'paper.md'
-        write_text(path.join(self.pj_dir, saved_path), full_md)
-        wc = len(re.sub(r'\s', '', full_md))
-        return FullPaper(
-            title=title, abstract=abstract.abstract or '',
-            chapters=draft_chapters, full_md=full_md,
-            saved_path=saved_path, word_count=wc, ai_generated=True,
-        )
-
-    def _parse_outline_titles(self, outline: str) -> List[str]:
-        """从大纲字符串解析章节标题列表（兼容 PaperPlan JSON / JSON 数组 / 文本行）。"""
-        if not outline or not outline.strip():
-            return []
-        text = outline.strip()
-        try:
-            obj = json.loads(text)
-        except Exception:
-            obj = None
-        titles: List[str] = []
-        if isinstance(obj, dict):
-            for s in (obj.get('outline') or []):
-                if isinstance(s, dict) and s.get('title'):
-                    titles.append(str(s['title']))
-                elif isinstance(s, str) and s.strip():
-                    titles.append(s.strip())
-        elif isinstance(obj, list):
-            for s in obj:
-                if isinstance(s, dict) and s.get('title'):
-                    titles.append(str(s['title']))
-                elif isinstance(s, str) and s.strip():
-                    titles.append(s.strip())
-        if titles:
-            return titles
-        # 文本行：每行 "## 标题 职责" 或 "- 标题"
-        for line in text.splitlines():
-            line = line.strip().lstrip('#-* \t')
-            if not line:
-                continue
-            # 去掉“：职责”等后缀，取标题
-            head = re.split(r'[：:]\s*', line, maxsplit=1)[0].strip()
-            if head:
-                titles.append(head)
-        return titles
-
-    def tool_reverse_outline(self, markdown: str) -> ReverseOutline:
-        """反向大纲测试：抽每段首句验证叙事连贯性。"""
-        return self._call_llm(REVERSE_OUTLINE_PROMPT_PMT, ReverseOutline,
-                              markdown=markdown)
-
-    # ── B. 论文审稿/评审 ───────────────────────────────────────
-
-    def tool_review_paper(self, text: str, focus: str = '',
-                          strictness: str = 'standard') -> ReviewReport:
-        """七大维度审稿（原创/问题/文献/方法/数据/讨论/逻辑）。"""
-        return self._call_llm(REVIEW_PAPER_PROMPT_PMT, ReviewReport,
-                              text=text, focus=focus, strictness=strictness)
-
-    def tool_classify_issues(self, issues: str) -> IssueClassification:
-        """审稿问题 A/B 分类：结构性 vs 无止境扩展型。"""
-        return self._call_llm(CLASSIFY_ISSUES_PROMPT_PMT, IssueClassification,
-                              issues=issues)
-
-    def tool_rate_maturity(self, issues: str = '',
-                           contributions: str = '') -> MaturityScore:
-        """论文成熟度五维评分 + 可终止修改信号。"""
-        return self._call_llm(RATE_MATURITY_PROMPT_PMT, MaturityScore,
-                              issues=issues, contributions=contributions)
-
-    def tool_write_rebuttal(self, review_comments: str,
-                            paper: str = '') -> Rebuttal:
-        """生成 Rebuttal 回复（缺数据标 [TBD]，不编造承诺）。"""
-        return self._call_llm(WRITE_REBUTTAL_PROMPT_PMT, Rebuttal,
-                              review_comments=review_comments, paper=paper)
-
-    def tool_detect_aigc(self, text: str, lang: str = '中文') -> AigcScore:
-        """AIGC 五维风险评分 + 高风险段落标记。"""
-        return self._call_llm(DETECT_AIGC_PROMPT_PMT, AigcScore,
-                              text=text, lang=lang)
-
-    def tool_audit_citations(self, latex: str, bibtex: str = '') -> CitationAudit:
-        """引用三元审计：存在性(确定性校验)+元数据/上下文(LLM)。"""
-        base = self.tool_validate_citations(latex, bibtex)
-        missing = set(base.missing_citations)
-        llm = self._call_llm(AUDIT_CITATIONS_PROMPT_PMT, CitationAudit,
-                             latex_context=latex, bibtex=bibtex)
-        for a in llm.audits:
-            a.exists = a.cite_key not in missing
-            if a.cite_key in missing:
-                a.decision = 'REMOVE' if a.decision == 'KEEP' else a.decision
-        return llm
-
-    def tool_detect_fraud(self, text: str) -> FraudReport:
-        """学术打假/数据异常启发式检测（图片/数据/统计/产出/引用异常）。"""
-        return self._call_llm(DETECT_FRAUD_PROMPT_PMT, FraudReport, text=text)
-
-    # ── C. 学位论文 ────────────────────────────────────────────
-
-    def tool_build_outline(self, topic: str, background: str = '') -> Outline:
-        """生成论文/学位论文章节级大纲。"""
-        return self._call_llm(BUILD_OUTLINE_PROMPT_PMT, Outline,
-                              topic=topic, background=background)
-
-    def tool_build_literature_pool(self, topic: str, max_results: int = 10) -> LiteraturePool:
-        """多源(arXiv+S2)检索并去重构建已验证文献池，写入工作区。"""
-        papers: List[Citation] = []
-        seen = set()
-        def _add(cit: Citation):
-            k = (cit.title or '').strip().lower()
-            if k and k not in seen:
-                seen.add(k)
-                papers.append(cit)
-        ar = self.tool_arxiv_search(topic, max_results)
-        for p in ar.papers:
-            _add(p)
-        try:
-            ss = self.tool_search_semantic_scholar(topic, max_results)
-            for p in ss.papers:
-                _add(p)
-        except Exception:
-            pass
-        pool = LiteraturePool(topic=topic, papers=papers,
-                              total=len(papers), sources=['arxiv', 's2'])
-        write_yaml_model(path.join(self.pj_dir, 'literature_pool.yaml'), pool)
-        return pool
-
-    def tool_write_thesis_chapter(self, plan: str, evidence: str = '',
-                                  references: str = '') -> SectionDraft:
-        """学位论文分章写作（Markdown，`#` 层级映射标题）。"""
-        return self._call_llm(WRITE_CHAPTER_PROMPT_PMT, SectionDraft,
-                              plan=plan, evidence=evidence, references=references)
-
-    def tool_create_three_line_table(self, caption: str, rows: Any,
-                                     columns: Optional[List[str]] = None) -> ThreeLineTable:
-        """生成三线表（LaTeX booktabs + CSV）。rows 为行数据（list 或 dict 列表）。"""
-        cols = columns or []
-        if rows and isinstance(rows[0], dict):
-            cols = cols or list(rows[0].keys())
-        def _esc(v):
-            return str(v).replace('%', '\\%').replace('_', '\\_').replace('&', '\\&')
-        header = ' & '.join(_esc(c) for c in cols) + ' \\\\'
-        body_lines = []
-        csv_rows = []
-        for r in rows:
-            if isinstance(r, dict):
-                vals = [r.get(c, '') for c in cols]
-            else:
-                vals = list(r)
-            body_lines.append(' & '.join(_esc(v) for v in vals) + ' \\\\')
-            csv_rows.append(vals)
-        colspec = 'c' * max(1, len(cols))
-        latex = (f"\\begin{{table}}[htbp]\n\\centering\n\\caption{{{caption}}}\n"
-                 f"\\begin{{tabular}}{{{colspec}}}\n\\toprule\n{header}\n\\midrule\n"
-                 + '\n'.join(body_lines) + f"\n\\bottomrule\n\\end{{tabular}}\n\\end{{table}}")
-        buf = io.StringIO()
-        w = csv.writer(buf)
-        if cols:
-            w.writerow(cols)
-        for row in csv_rows:
-            w.writerow([str(v) for v in row])
-        return ThreeLineTable(caption=caption, latex=latex, csv=buf.getvalue().strip())
-
-    @staticmethod
-    def _figure_script(fig_type: str, spec: str, data: str, output: str) -> str:
-        """生成 matplotlib 绘图脚本（fig_type: line/scatter/bar）。"""
-        data_json = data or '{"x":[],"y":[]}'
-        return (
-            "import json\n"
-            "from matplotlib import pyplot as plt\n"
-            f"data = json.loads({data_json!r})\n"
-            "x = data.get('x', list(range(len(data.get('y', [])))))\n"
-            "y = data.get('y', [])\n"
-            f"fig_type = {fig_type!r}\n"
-            "fig, ax = plt.subplots(figsize=(6,4), dpi=300)\n"
-            "if fig_type == 'scatter':\n"
-            "    ax.scatter(x, y, s=20)\n"
-            "elif fig_type == 'bar':\n"
-            "    ax.bar([str(i) for i in x], y)\n"
-            "else:\n"
-            "    ax.plot(x, y, marker='o', linewidth=1.5)\n"
-            f"ax.set_title({spec or 'Figure'!r})\n"
-            "ax.grid(True, alpha=0.3)\n"
-            "fig.tight_layout()\n"
-            f"fig.savefig({output!r}, bbox_inches='tight')\n"
-        )
-
-    def tool_generate_figure(self, fig_type: str = 'line', spec: str = '',
-                              data: str = '', output: str = '') -> FigureResult:
-        """按规格生成期刊级图（matplotlib，300dpi），data 为 JSON {x,y} 或散点。"""
-        sandbox = path.join(self.pj_dir, 'sandbox')
-        os.makedirs(sandbox, exist_ok=True)
-        fid = 'figure_' + hashlib.md5(
-            (fig_type + spec + data).encode('utf8')).hexdigest()[:8]
-        script = path.join(sandbox, fid + '.py')
-        output = output or path.join(sandbox, fid + '.png')
-        write_text(script, self._figure_script(fig_type, spec, data, output))
-        try:
-            r = subprocess.run(['python', script], cwd=sandbox,
-                               capture_output=True, text=True, timeout=60)
-            ok = path.isfile(output) and r.returncode == 0
-        except subprocess.TimeoutExpired:
-            ok = False
-            r = None
-        return FigureResult(
-            path=output if ok else script, engine='matplotlib', spec=fig_type,
-            notes='生成成功' if ok else (
-                f'脚本已生成但渲染失败，可在沙箱运行：{(r.stderr if r else "超时")[:200]}'))
-
-    def tool_merge_drafts(self, draft_files: List[str]) -> MergeResult:
-        """合并多份章节草稿为终稿（按章节号排序，去重参考文献）。"""
-        def _key(f):
-            m = re.search(r'(\d+)', path.basename(f))
-            return int(m.group(1)) if m else 999
-        merged = []
-        for f in sorted(draft_files, key=_key):
-            fp = f if path.isabs(f) else path.join(self.pj_dir, f)
-            merged.append(read_text(fp))
-        final = '\n\n'.join(merged)
-        ref_lines = [l for l in final.splitlines()
-                     if re.match(r'^\[?\d+[\]\.]', l.strip())]
-        dedup = max(0, len(ref_lines) - len(set(ref_lines)))
-        return MergeResult(final_md=final, files_merged=sorted(draft_files),
-                           references_dedup=dedup)
-
-    def tool_format_references(self, refs: str, style: str = 'gb') -> FormattedRefs:
-        """按 gb/ieee/apa 格式化参考文献。refs 为每行一条或 JSON 数组。"""
-        obj = None
-        if refs.strip().startswith('['):
-            try:
-                obj = json.loads(refs)
-            except Exception:
-                obj = None
-        lines = [refs] if obj is None else obj
-        entries = []
-        for i, ref in enumerate(lines):
-            if isinstance(ref, dict):
-                a = ref.get('authors', '')
-                t = ref.get('title', '')
-                y = ref.get('year', '')
-                v = ref.get('venue', '')
-            else:
-                a = t = y = v = ''
-                t = str(ref)
-            if style == 'gb':
-                text = f'[{i + 1}] {a}. {t}[J]. {v}, {y}.'
-            elif style == 'ieee':
-                text = f'{a}, \u201c{t},\u201d {v}, {y}.'
-            else:  # apa
-                text = f'{a} ({y}). {t}. {v}.'
-            entries.append(ReferenceEntry(style=style, text=text))
-        return FormattedRefs(style=style, entries=entries,
-                             full_text='\n'.join(e.text for e in entries))
-
-    def tool_plan_defense_pptx(self, thesis: str) -> DefenseDeck:
-        """生成毕业答辩 PPT 提纲（12-16 页，含配图提示）。"""
-        return self._call_llm(PLAN_DEFENSE_PROMPT_PMT, DefenseDeck, thesis=thesis)
-
-    # ── D. 数学建模/期刊图/排版 ─────────────────────────────────
-
-    def tool_analyze_modeling_problem(self, problem_text: str) -> ModelingAnalysis:
-        """数模赛题分析：子问题拆解、假设、建模路线。"""
-        return self._call_llm(ANALYZE_MODELING_PROMPT_PMT, ModelingAnalysis,
-                              problem_text=problem_text)
-
-    def tool_formulate_model(self, analysis: str) -> ModelPlan:
-        """基于问题分析形成建模方案（目标/变量/约束/方法/指标/风险）。"""
-        return self._call_llm(FORMULATE_MODEL_PROMPT_PMT, ModelPlan, analysis=analysis)
-
-    def tool_generate_model_code(self, plan: str, data: str = '') -> ModelCode:
-        """生成可运行的建模 Python 代码（可在沙箱执行）。"""
-        return self._call_llm(GENERATE_MODEL_CODE_PROMPT_PMT, ModelCode,
-                              plan=plan, data=data)
-
-    def tool_generate_flow_diagram(self, description: str,
-                                   kind: str = 'mermaid') -> DiagramCode:
-        """根据描述生成流程图源码（mermaid/plantuml/dot）。"""
-        pmt = ('你是流程图生成器。根据描述生成 {kind} 图源码。\n{_JSON_OUT}\n\n'
-               'Schema：{{ "kind": "{kind}", "source": "图源码", "render_hint": "渲染提示" }}\n\n'
-               '## 描述\n[content]\n{description}\n[/content]')
-        return self._call_llm(pmt, DiagramCode, description=description, kind=kind)
-
-    def tool_ai_figure_prompt(self, context: str,
-                              palette: str = 'Okabe-Ito') -> AiFigurePrompt:
-        """生成学术 AI 生图四层提示词（配色方案）。"""
-        return self._call_llm(AI_FIGURE_PROMPT_PMT, AiFigurePrompt,
-                              context=context, palette=palette)
-
-    def tool_check_figures(self, paths: List[str]) -> FigureCheck:
-        """图表 QA 审计：尺寸/分辨率/质量检查（PIL）。"""
-        from PIL import Image
-        items = []
-        for p in paths:
-            fp = p if path.isabs(p) else path.join(self.pj_dir, p)
-            issues = []
-            try:
-                im = Image.open(fp)
-                w, h = im.size
-                dpi = im.info.get('dpi', (0, 0))
-                dpi_v = dpi[0] if isinstance(dpi, tuple) and dpi[0] else 0.0
-                ok = True
-                if w < 600:
-                    ok = False
-                    issues.append('宽度不足 600px')
-                if dpi_v and dpi_v < 150:
-                    ok = False
-                    issues.append(f'DPI 偏低 {dpi_v}')
-                items.append(FigureCheckItem(path=p, width_px=w, height_px=h,
-                                             dpi=float(dpi_v), ok=ok, issues=issues))
-            except Exception as ex:
-                items.append(FigureCheckItem(path=p, ok=False,
-                                             issues=[f'无法读取：{ex}']))
-        return FigureCheck(files=items)
-
-    def tool_format_tex_for_venue(self, markdown: str,
-                                  venue: str = 'ieee') -> VenueTeX:
-        """按 IEEE/Nature/中文核心/学位论文模板输出 LaTeX。"""
-        return self._call_llm(FORMAT_TEX_VENUE_PROMPT_PMT, VenueTeX,
-                              markdown=markdown, venue=venue)
-
-    # ── E. 论文复现代码生成（源自 code 子命令 code_agent） ───
-
-    def _call_code_llm(
-        self, pmt: str, out_model: Type[BaseModel],
-        cache_prefix: str, parse_output: Callable,
-        **kw) -> BaseModel:
-        """调用 code 系列提示词生成结果，带文件缓存与 AI 标记。
-
-        与 _call_llm 的区别：code 提示词用 render_prompt 渲染（正则替换，
-        兼容提示词内字面花括号），不注入 _JSON_OUT。
-        """
-        user = render_prompt(pmt, **kw)
-        cache_fname = self._cache_fname(cache_prefix, user)
-        r = read_yaml_model(cache_fname, out_model)
-        if r:
-            return r
-        res = self.llm.call_llm_retry(
-            user, self.model,
-            retry=self.retry, temp=self.temperature,
-            max_tokens=self.max_tokens,
-            parse_output=parse_output)
-        write_yaml_model(cache_fname, res)
+    def _load_state(self) -> PipelineStateClaw:
+        state = read_yaml_model(path.join(self.pj_dir, 'pipeline_state.yaml'), PipelineStateClaw)
+        if state:
+            return state
+        return PipelineStateClaw(project_id=self.project_id)
+
+    def _save_state(self, state: PipelineStateClaw) -> None:
+        write_yaml_model(path.join(self.pj_dir, 'pipeline_state.yaml'), state)
+
+    def _write_checkpoint(self, stage_num: int) -> None:
+        write_text(path.join(self.pj_dir, 'checkpoint.json'),
+                   json_dump_model({'last_completed_stage': stage_num}))
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Phase A: 研究界定 (Stage 1-2)
+    # ═══════════════════════════════════════════════════════════════════
+
+    def tool_stage_topic_init(self, topic: str = '', domains: str = 'machine-learning') -> TopicInitOutput:
+        cached = self._load_stage_output(1, TopicInitOutput)
+        if cached:
+            return cached
+        res = self._call_llm(TOPIC_INIT_PMT, TopicInitOutput,
+                             topic=topic or self.args.topic or self.args.goal,
+                             domains=domains)
+        self._save_stage_output(1, res)
         return res
 
-    def tool_gen_plan(self, paper: str) -> CodePlan:
-        """根据论文生成复现计划（code 子命令第一步）。"""
-        return self._call_code_llm(
-            PLAN_PMT, CodePlan, 'code_plan',
-            lambda s: CodePlan(plan=s.strip()),
-            paper=paper)
+    def tool_stage_problem_decompose(self, topic: str = '', smart_goal: str = '',
+                                     constraints: str = '') -> ProblemDecomposeOutput:
+        cached = self._load_stage_output(2, ProblemDecomposeOutput)
+        if cached:
+            return cached
+        res = self._call_llm(PROBLEM_DECOMPOSE_PMT, ProblemDecomposeOutput,
+                             topic=topic or self.args.topic or self.args.goal,
+                             smart_goal=smart_goal,
+                             constraints=constraints)
+        self._save_stage_output(2, res)
+        return res
 
-    def tool_gen_file_list(self, paper: str, plan: str) -> FListResult:
-        """根据论文和计划生成项目文件列表及接口设计。"""
-        return self._call_code_llm(
-            FLIST_PMT, FListResult, 'code_flist',
-            lambda s: FListResult(**json_repair.loads(ext_code_block(s))),
-            paper=paper, plan=plan)
+    # ═══════════════════════════════════════════════════════════════════
+    # Phase B: 文献发现 (Stage 3-6)
+    # ═══════════════════════════════════════════════════════════════════
 
-    def tool_gen_tasks(self, paper: str, plan: str, flist: str) -> TasksResult:
-        """根据论文、计划和文件列表生成实现任务。"""
-        return self._call_code_llm(
-            TASKS_PMT, TasksResult, 'code_tasks',
-            lambda s: TasksResult(**json_repair.loads(ext_code_block(s))),
-            paper=paper, plan=plan, flist=flist)
+    def tool_stage_search_strategy(self, topic: str = '', problem_tree: str = '') -> SearchStrategyOutput:
+        cached = self._load_stage_output(3, SearchStrategyOutput)
+        if cached:
+            return cached
+        res = self._call_llm(SEARCH_STRATEGY_PMT, SearchStrategyOutput,
+                             topic=topic or self.args.topic or self.args.goal,
+                             problem_tree=problem_tree)
+        self._save_stage_output(3, res)
+        return res
 
-    def tool_gen_config(self, paper: str, plan: str, flist: str,
-                        tasks: str) -> CodeConfig:
-        """根据规划、文件列表和任务生成配置文件（config.yaml）内容。"""
-        return self._call_code_llm(
-            CFG_PMT, CodeConfig, 'code_config',
-            lambda s: CodeConfig(
-                config=re.search(r'```\w*([\s\S]+?)```', s).group(1)),
-            paper=paper, plan=plan, flist=flist, tasks=tasks)
+    def tool_stage_literature_collect(self, topic: str = '', plan_text: str = '') -> LiteratureCollectOutput:
+        cached = self._load_stage_output(4, LiteratureCollectOutput)
+        if cached:
+            return cached
+        res = self._call_llm(LITERATURE_COLLECT_PMT, LiteratureCollectOutput,
+                             topic=topic or self.args.topic or self.args.goal,
+                             plan_text=plan_text)
+        self._save_stage_output(4, res)
+        return res
 
-    def tool_gen_logic_analysis(
-        self, paper: str, plan: str, flist: str, tasks: str,
-        config: str, fname: str, fdesc: str,
-    ) -> CodeAnalysis:
-        """为单个待实现文件生成逻辑分析。"""
-        return self._call_code_llm(
-            ANLS_PMT, CodeAnalysis, 'code_anls',
-            lambda s: CodeAnalysis(analysis=s.strip()),
-            paper=paper, plan=plan, flist=flist, tasks=tasks,
-            config=config, fname=fname, fdesc=fdesc)
+    def tool_stage_literature_screen(self, topic: str = '', domains: str = 'machine-learning',
+                                     quality_threshold: str = '4.0',
+                                     candidates_text: str = '') -> LiteratureScreenOutput:
+        cached = self._load_stage_output(5, LiteratureScreenOutput)
+        if cached:
+            return cached
+        res = self._call_llm(LITERATURE_SCREEN_PMT, LiteratureScreenOutput,
+                             topic=topic or self.args.topic or self.args.goal,
+                             domains=domains,
+                             quality_threshold=quality_threshold,
+                             candidates_text=candidates_text)
+        self._save_stage_output(5, res)
+        return res
 
-    def tool_gen_code(
-        self, paper: str, plan: str, flist: str, tasks: str,
-        done_file_list: str, todo_file_name: str, logic_analysis: str,
-    ) -> CodeGen:
-        """根据单个文件的逻辑分析生成源码。"""
-        return self._call_code_llm(
-            CODE_PMT, CodeGen, 'code_gen',
-            lambda s: CodeGen(
-                code=re.search(r'```\w*([\s\S]+?)```', s).group(1)),
-            paper=paper, plan=plan, flist=flist, tasks=tasks,
-            done_file_lst=done_file_list,
-            todo_file_name=todo_file_name,
-            logic_analysis=logic_analysis)
+    def tool_stage_knowledge_extract(self, shortlist: str = '') -> KnowledgeExtractOutput:
+        cached = self._load_stage_output(6, KnowledgeExtractOutput)
+        if cached:
+            return cached
+        res = self._call_llm(KNOWLEDGE_EXTRACT_PMT, KnowledgeExtractOutput,
+                             shortlist=shortlist)
+        self._save_stage_output(6, res)
+        return res
 
-    # ── 工具参数 Schema ─────────────────────────────────────────
+    # ═══════════════════════════════════════════════════════════════════
+    # Phase C: 知识合成 (Stage 7-8)
+    # ═══════════════════════════════════════════════════════════════════
+
+    def tool_stage_synthesis(self, topic: str = '', cards_context: str = '') -> SynthesisOutput:
+        cached = self._load_stage_output(7, SynthesisOutput)
+        if cached:
+            return cached
+        res = self._call_llm(SYNTHESIS_PMT, SynthesisOutput,
+                             topic=topic or self.args.topic or self.args.goal,
+                             cards_context=cards_context)
+        self._save_stage_output(7, res)
+        return res
+
+    def tool_stage_hypothesis_gen(self, synthesis: str = '') -> HypothesisGenOutput:
+        cached = self._load_stage_output(8, HypothesisGenOutput)
+        if cached:
+            return cached
+        res = self._call_llm(HYPOTHESIS_GEN_PMT, HypothesisGenOutput,
+                             synthesis=synthesis)
+        self._save_stage_output(8, res)
+        return res
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Phase D: 实验设计 (Stage 9-11)
+    # ═══════════════════════════════════════════════════════════════════
+
+    def tool_stage_experiment_design(self, preamble: str = '', hypotheses: str = '') -> ExperimentDesignOutput:
+        cached = self._load_stage_output(9, ExperimentDesignOutput)
+        if cached:
+            return cached
+        res = self._call_llm(EXPERIMENT_DESIGN_PMT, ExperimentDesignOutput,
+                             preamble=preamble, hypotheses=hypotheses)
+        self._save_stage_output(9, res)
+        return res
+
+    def tool_stage_code_generation(self, topic: str = '', exp_plan: str = '',
+                                   metric: str = 'primary_metric') -> CodeGenerationOutput:
+        cached = self._load_stage_output(10, CodeGenerationOutput)
+        if cached:
+            return cached
+        res = self._call_llm(CODE_GENERATION_PMT, CodeGenerationOutput,
+                             topic=topic or self.args.topic or self.args.goal,
+                             exp_plan=exp_plan,
+                             metric=metric)
+        self._save_stage_output(10, res)
+        # 将生成的代码写入沙箱目录
+        sandbox = path.join(self.pj_dir, 'sandbox')
+        os.makedirs(sandbox, exist_ok=True)
+        for fname, code in (res.files or {}).items():
+            safe = path.basename(fname)
+            if safe and safe.endswith('.py'):
+                write_text(path.join(sandbox, safe), code)
+        return res
+
+    def tool_stage_resource_planning(self, exp_plan: str = '') -> ResourcePlanningOutput:
+        cached = self._load_stage_output(11, ResourcePlanningOutput)
+        if cached:
+            return cached
+        res = self._call_llm(RESOURCE_PLANNING_PMT, ResourcePlanningOutput,
+                             exp_plan=exp_plan)
+        self._save_stage_output(11, res)
+        return res
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Phase E: 实验执行 (Stage 12-13)
+    # ═══════════════════════════════════════════════════════════════════
+
+    def tool_stage_experiment_run(self, command: str = '', timeout_sec: int = 120) -> ExperimentRunOutput:
+        """在沙箱中实际执行实验命令，返回 stdout/stderr/metrics/返回码。"""
+        cached = self._load_stage_output(12, ExperimentRunOutput)
+        if cached:
+            return cached
+        sandbox = path.join(self.pj_dir, 'sandbox')
+        os.makedirs(sandbox, exist_ok=True)
+        cmd = command or 'python main.py'
+        logs = ''
+        returncode = -1
+        status = 'error'
+        try:
+            r = subprocess.run(
+                cmd, shell=True, cwd=sandbox,
+                capture_output=True, text=True, timeout=max(1, int(timeout_sec)),
+            )
+            logs = (r.stdout or '') + (r.stderr or '')
+            returncode = r.returncode
+            status = 'ok' if r.returncode == 0 else 'error'
+        except subprocess.TimeoutExpired as ex:
+            logs = f'[超时 {timeout_sec}s]\n'
+            logs += (getattr(ex, 'stdout', b'') or b'').decode('utf8', 'replace')
+            logs += (getattr(ex, 'stderr', b'') or b'').decode('utf8', 'replace')
+            returncode = -1
+            status = 'timeout'
+        except Exception as ex:
+            logs = f'执行异常：{ex}'
+            returncode = -1
+            status = 'error'
+        write_text(path.join(sandbox, 'run.log'), logs)
+        # 尝试从 stdout 中解析 name: value 指标
+        metrics: Dict[str, Any] = {}
+        for line in logs.splitlines():
+            m = re.match(r'\s*([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*([^\s]+)', line)
+            if m:
+                try:
+                    metrics[m.group(1)] = float(m.group(2))
+                except ValueError:
+                    metrics[m.group(1)] = m.group(2)
+        res = ExperimentRunOutput(
+            stage='EXPERIMENT_RUN', status=status,
+            stdout=logs, stderr='', metrics=metrics, returncode=returncode,
+            artifacts=[path.join('sandbox', 'run.log')],
+        )
+        self._save_stage_output(12, res)
+        return res
+
+    def tool_stage_iterative_refine(self, files_context: str = '', run_summaries: str = '',
+                                    metric_key: str = 'primary_metric',
+                                    metric_direction: str = 'maximize') -> IterativeRefineOutput:
+        cached = self._load_stage_output(13, IterativeRefineOutput)
+        if cached:
+            return cached
+        res = self._call_llm(ITERATIVE_REFINE_PMT, IterativeRefineOutput,
+                             files_context=files_context,
+                             run_summaries=run_summaries,
+                             metric_key=metric_key,
+                             metric_direction=metric_direction)
+        self._save_stage_output(13, res)
+        # 写回改进后的代码到沙箱
+        sandbox = path.join(self.pj_dir, 'sandbox')
+        os.makedirs(sandbox, exist_ok=True)
+        for fname, code in (res.files or {}).items():
+            safe = path.basename(fname)
+            if safe and safe.endswith('.py'):
+                write_text(path.join(sandbox, safe), code)
+        return res
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Phase F: 分析决策 (Stage 14-15)
+    # ═══════════════════════════════════════════════════════════════════
+
+    def tool_stage_result_analysis(self, preamble: str = '', data_context: str = '',
+                                   context: str = '') -> ResultAnalysisOutput:
+        cached = self._load_stage_output(14, ResultAnalysisOutput)
+        if cached:
+            return cached
+        res = self._call_llm(RESULT_ANALYSIS_PMT, ResultAnalysisOutput,
+                             preamble=preamble,
+                             data_context=data_context,
+                             context=context)
+        self._save_stage_output(14, res)
+        return res
+
+    def tool_stage_research_decision(self, analysis: str = '') -> ResearchDecisionOutput:
+        cached = self._load_stage_output(15, ResearchDecisionOutput)
+        if cached:
+            return cached
+        res = self._call_llm(RESEARCH_DECISION_PMT, ResearchDecisionOutput,
+                             analysis=analysis)
+        self._save_stage_output(15, res)
+        return res
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Phase G: 论文写作 (Stage 16-19)
+    # ═══════════════════════════════════════════════════════════════════
+
+    def tool_stage_paper_outline(self, topic: str = '', analysis: str = '',
+                                 decision: str = '', feedback: str = '') -> PaperOutlineOutput:
+        cached = self._load_stage_output(16, PaperOutlineOutput)
+        if cached:
+            return cached
+        res = self._call_llm(PAPER_OUTLINE_PMT, PaperOutlineOutput,
+                             topic=topic or self.args.topic or self.args.goal,
+                             analysis=analysis, decision=decision, feedback=feedback)
+        self._save_stage_output(16, res)
+        return res
+
+    def tool_stage_paper_draft(self, outline: str = '', results: str = '',
+                               citations: str = '', topic_constraint: str = '',
+                               min_words: Optional[int] = None,
+                               max_words: Optional[int] = None,
+                               abstract_min: int = 150, abstract_max: int = 250,
+                               intro_min: int = 800, intro_max: int = 1000,
+                               related_min: int = 600, related_max: int = 800,
+                               method_min: int = 1000, method_max: int = 1500,
+                               experiment_min: int = 800, experiment_max: int = 1200,
+                               results_min: int = 600, results_max: int = 800,
+                               discussion_min: int = 400, discussion_max: int = 600,
+                               limitations_min: int = 200, limitations_max: int = 300,
+                               conclusion_min: int = 200, conclusion_max: int = 300) -> PaperDraftOutput:
+        cached = self._load_stage_output(17, PaperDraftOutput)
+        if cached:
+            return cached
+        res = self._call_llm(
+            PAPER_DRAFT_PMT, PaperDraftOutput,
+            max_tokens=16384,
+            outline=outline,
+            results=results,
+            citations=citations,
+            topic_constraint=topic_constraint,
+            min_words=min_words if min_words is not None else self.paper_min_words,
+            max_words=max_words if max_words is not None else self.paper_max_words,
+            abstract_min=abstract_min, abstract_max=abstract_max,
+            intro_min=intro_min, intro_max=intro_max,
+            related_min=related_min, related_max=related_max,
+            method_min=method_min, method_max=method_max,
+            experiment_min=experiment_min, experiment_max=experiment_max,
+            results_min=results_min, results_max=results_max,
+            discussion_min=discussion_min, discussion_max=discussion_max,
+            limitations_min=limitations_min, limitations_max=limitations_max,
+            conclusion_min=conclusion_min, conclusion_max=conclusion_max,
+        )
+        self._save_stage_output(17, res)
+        return res
+
+    def tool_stage_peer_review(self, draft: str = '', experiment_evidence: str = '',
+                               topic: str = '') -> PeerReviewOutput:
+        cached = self._load_stage_output(18, PeerReviewOutput)
+        if cached:
+            return cached
+        res = self._call_llm(PEER_REVIEW_PMT, PeerReviewOutput,
+                             draft=draft,
+                             experiment_evidence=experiment_evidence,
+                             topic=topic or self.args.topic or self.args.goal)
+        self._save_stage_output(18, res)
+        return res
+
+    def tool_stage_paper_revision(self, draft: str = '', reviews: str = '',
+                                  topic_constraint: str = '') -> PaperRevisionOutput:
+        cached = self._load_stage_output(19, PaperRevisionOutput)
+        if cached:
+            return cached
+        res = self._call_llm(PAPER_REVISION_PMT, PaperRevisionOutput,
+                             draft=draft, reviews=reviews, topic_constraint=topic_constraint)
+        self._save_stage_output(19, res)
+        return res
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Phase H: 最终交付 (Stage 20-23)
+    # ═══════════════════════════════════════════════════════════════════
+
+    def tool_stage_quality_gate(self, revised: str = '', quality_threshold: str = '7.0') -> QualityGateOutput:
+        cached = self._load_stage_output(20, QualityGateOutput)
+        if cached:
+            return cached
+        res = self._call_llm(QUALITY_GATE_PMT, QualityGateOutput,
+                             revised=revised, quality_threshold=quality_threshold)
+        self._save_stage_output(20, res)
+        return res
+
+    def tool_stage_knowledge_archive(self, decision: str = '', analysis: str = '',
+                                     revised: str = '') -> KnowledgeArchiveOutput:
+        cached = self._load_stage_output(21, KnowledgeArchiveOutput)
+        if cached:
+            return cached
+        res = self._call_llm(KNOWLEDGE_ARCHIVE_PMT, KnowledgeArchiveOutput,
+                             decision=decision, analysis=analysis, revised=revised)
+        self._save_stage_output(21, res)
+        return res
+
+    def tool_stage_export_publish(self, revised: str = '', target_conference: str = 'neurips_2025',
+                                  authors: str = 'Anonymous', bib_file: str = 'references') -> ExportPublishOutput:
+        cached = self._load_stage_output(22, ExportPublishOutput)
+        if cached:
+            return cached
+        res = self._call_llm(EXPORT_PUBLISH_PMT, ExportPublishOutput,
+                             max_tokens=16384,
+                             revised=revised,
+                             target_conference=target_conference,
+                             authors=authors, bib_file=bib_file)
+        self._save_stage_output(22, res)
+        # 打包 deliverables 目录
+        deliverables = path.join(self.pj_dir, 'deliverables')
+        os.makedirs(deliverables, exist_ok=True)
+        stage_22_dir = self._stage_dir(22)
+        # 拷贝 tex / bib（若有）
+        tex_src = path.join(stage_22_dir, 'paper.tex')
+        bib_src = path.join(stage_22_dir, 'references_bib.md')
+        if path.isfile(tex_src):
+            write_text(path.join(deliverables, 'paper.tex'), read_text(tex_src))
+            res.paper_tex_path = 'deliverables/paper.tex'
+        if path.isfile(bib_src):
+            write_text(path.join(deliverables, 'references.bib'), read_text(bib_src))
+            res.bib_path = 'deliverables/references.bib'
+        # paper_final.md 优先取 stage-19 修订稿，其次 stage-17 草稿
+        paper_md = None
+        for cand in [self._stage_output_path(19), self._stage_output_path(17)]:
+            try:
+                obj = json.loads(read_text(cand) or '{}')
+                md = obj.get('revised_md') or obj.get('full_md', '')
+                if md:
+                    paper_md = md
+                    break
+            except Exception:
+                continue
+        if paper_md:
+            write_text(path.join(deliverables, 'paper_final.md'), paper_md)
+            res.paper_md_path = 'deliverables/paper_final.md'
+        res.deliverables_dir = 'deliverables'
+        res.manifest = {
+            'project_id': self.project_id,
+            'target_conference': target_conference,
+            'authors': authors,
+            'files': {
+                'paper_final.md': res.paper_md_path,
+                'paper.tex': res.paper_tex_path,
+                'references.bib': res.bib_path,
+            },
+            'generated': datetime.datetime.now().isoformat(),
+        }
+        self._save_stage_output(22, res)
+        return res
+
+    def tool_stage_citation_verify(self, tex: str = '', bib: str = '') -> CitationVerifyOutput:
+        cached = self._load_stage_output(23, CitationVerifyOutput)
+        if cached:
+            return cached
+        res = self._call_llm(CITATION_VERIFY_PMT, CitationVerifyOutput,
+                             tex=tex, bib=bib)
+        self._save_stage_output(23, res)
+        return res
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 工具参数 Schema
+    # ═══════════════════════════════════════════════════════════════════
 
     _TOOL_PARAMS: Dict[str, Dict[str, Any]] = {
         **ToolsMixin._TOOL_PARAMS,
-        # 文献检索
-        "tool_arxiv_search": params_schema(
-            required=['query'],
-            query=base_schema('string', '检索词'),
-            max_results=base_schema('integer', '最大返回数 1~100，默认 10（按最新提交排序）'),
+        # Phase A
+        "tool_stage_topic_init": params_schema(
+            topic=base_schema('string', '研究题目'),
+            domains=base_schema('string', '研究领域'),
         ),
-        "tool_arxiv_get": params_schema(
-            required=['url'],
-            url=base_schema('string', 'arXiv 论文的 abs 链接或 arXiv ID（如 2301.03762）'),
+        "tool_stage_problem_decompose": params_schema(
+            topic=base_schema('string', '研究题目'),
+            smart_goal=base_schema('string', 'SMART 目标'),
+            constraints=base_schema('string', '约束条件'),
         ),
-        "tool_search_semantic_scholar": params_schema(
-            required=['query'],
-            query=base_schema('string', '检索词'),
-            limit=base_schema('integer', '最大返回数 1~100，默认 10'),
+        # Phase B
+        "tool_stage_search_strategy": params_schema(
+            topic=base_schema('string', '研究题目'),
+            problem_tree=base_schema('string', '问题树'),
         ),
-        "tool_get_citation_graph": params_schema(
-            required=['paper_id'],
-            paper_id=base_schema('string', '论文ID（S2 paperId 或 arXiv ID）'),
-            direction=base_schema('string', 'citations（施引）/ references（该文引用的文献）'),
-            limit=base_schema('integer', '最大返回数，默认 10'),
+        "tool_stage_literature_collect": params_schema(
+            topic=base_schema('string', '研究题目'),
+            plan_text=base_schema('string', '检索计划文本'),
         ),
-        # 知识检索
-        "tool_retrieve_knowledge": params_schema(
-            required=['query'],
-            query=base_schema('string', '检索词'),
-            top_k=base_schema('integer', '返回条数，默认 5'),
+        "tool_stage_literature_screen": params_schema(
+            required=['topic', 'candidates_text'],
+            topic=base_schema('string', '研究题目'),
+            domains=base_schema('string', '领域'),
+            quality_threshold=base_schema('string', '质量阈值'),
+            candidates_text=base_schema('string', '候选论文 JSONL'),
         ),
-        # 假设卡
-        "tool_create_hypothesis_card": params_schema(
-            required=['question', 'prediction'],
-            question=base_schema('string', '研究问题'),
-            prediction=base_schema('string', '可检验预测'),
-            baselines=str_list_schema('基线方法'),
-            metrics=str_list_schema('评估指标'),
-            risks=str_list_schema('已知风险'),
-            contribution=base_schema('string', '潜在贡献点'),
-            references=str_list_schema('支撑引用 source_id 列表'),
+        "tool_stage_knowledge_extract": params_schema(
+            required=['shortlist'],
+            shortlist=base_schema('string', '筛选短名单'),
         ),
-        # 沙箱 / git / 实验记录
-        "tool_run_in_sandbox": params_schema(
-            required=['command'],
-            command=base_schema('string', '要执行的 shell 命令'),
-            timeout_sec=base_schema('integer', '超时秒数，默认 120'),
-            env=str_str_map_schema('附加环境变量'),
+        # Phase C
+        "tool_stage_synthesis": params_schema(
+            topic=base_schema('string', '研究题目'),
+            cards_context=base_schema('string', '知识卡上下文'),
         ),
-        "tool_git_commit": params_schema(
-            required=['message'],
-            message=base_schema('string', '提交信息'),
-            files=str_list_schema('要提交的文件，缺省全部'),
+        "tool_stage_hypothesis_gen": params_schema(
+            required=['synthesis'],
+            synthesis=base_schema('string', '合成结果'),
         ),
-        "tool_log_mlflow": params_schema(
-            run_id=base_schema('string', '运行ID，缺省自动生成'),
-            params=base_schema('object', '实验参数'),
-            metrics=base_schema('object', '实验指标'),
-            artifacts=str_list_schema('产物文件路径'),
+        # Phase D
+        "tool_stage_experiment_design": params_schema(
+            preamble=base_schema('string', '前言'),
+            hypotheses=base_schema('string', '假设'),
         ),
-        # 实验代码编写与验证
-        "tool_generate_experiment_code": params_schema(
-            required=['experiment_plan'],
-            experiment_plan=base_schema('string', '实验计划（方法、指标、基线）'),
-            hypothesis=base_schema('string', '待验证假设'),
-            data_source=base_schema('string', '数据来源（本地路径或合成说明）'),
-            filename=base_schema('string', '代码文件名，缺省 experiment.py'),
+        "tool_stage_code_generation": params_schema(
+            topic=base_schema('string', '研究题目'),
+            exp_plan=base_schema('string', '实验计划'),
+            metric=base_schema('string', '主指标键'),
         ),
-        "tool_verify_experiment_code": params_schema(
-            filename=base_schema('string', '沙箱内代码文件名，缺省 experiment.py'),
-            smoke=base_schema('boolean', '是否冒烟运行，默认 true'),
-            timeout_sec=base_schema('integer', '冒烟运行超时秒数，默认 60'),
+        "tool_stage_resource_planning": params_schema(
+            exp_plan=base_schema('string', '实验计划'),
         ),
-        "tool_verify_result_consistency": params_schema(
-            required=['claimed_metrics'],
-            claimed_metrics=base_schema('string', '声称的实验指标（如 JSON 或文本）'),
-            run_id=base_schema('string', '沙箱运行 run_id，据此读取原始日志'),
-            log=base_schema('string', '真实运行日志文本（未提供 run_id 时使用）'),
+        # Phase E
+        "tool_stage_experiment_run": params_schema(
+            command=base_schema('string', '运行命令'),
+            timeout_sec=base_schema('integer', '超时秒数'),
         ),
-        # 引用校验 / LaTeX
-        "tool_find_citation": params_schema(
-            required=['sentence'],
-            sentence=base_schema('string', '要检索引用文献的句子'),
+        "tool_stage_iterative_refine": params_schema(
+            files_context=base_schema('string', '当前项目文件'),
+            run_summaries=base_schema('string', '运行摘要 JSON'),
+            metric_key=base_schema('string', '主指标键'),
+            metric_direction=base_schema('string', '指标方向 maximize/minimize'),
         ),
-        "tool_validate_citations": params_schema(
-            required=['latex', 'bibtex'],
-            latex=base_schema('string', 'LaTeX 正文'),
-            bibtex=base_schema('string', 'bibtex 条目'),
+        # Phase F
+        "tool_stage_result_analysis": params_schema(
+            preamble=base_schema('string', '前言'),
+            data_context=base_schema('string', '数据上下文'),
+            context=base_schema('string', '运行上下文'),
         ),
-        "tool_compile_latex": params_schema(
-            required=['tex_source'],
-            tex_source=base_schema('string', 'LaTeX 源码'),
-        ),
-        # 审批 / 状态机
-        "tool_request_user_approval": params_schema(
-            required=['stage'],
-            stage=base_schema('string', '申请审批的阶段/门禁'),
-            payload=base_schema('string', '审批说明'),
-        ),
-        "tool_update_pipeline_state": params_schema(
-            stage=base_schema('string', '当前阶段（有效值见状态机）'),
-            gates=base_schema('object', '门禁通过情况，如 {G1: true}'),
-            artifacts=str_list_schema('新增产物路径'),
-            citations=str_list_schema('新增已确认引用 source_id'),
-            results=str_list_schema('新增已确认实验 run_id'),
-            approvals=str_list_schema('新增审批记录'),
-            next_action=base_schema('string', '下一步动作'),
-        ),
-
-        # ── A. 写作/润色 ───────────────────────────────────────
-        "tool_optimize_prompt": params_schema(
-            required=['raw'],
-            raw=base_schema('string', '用户模糊的原始需求'),
-            purpose=base_schema('string', '用途 review/writing/polish'),
-        ),
-        "tool_translate_paper": params_schema(
-            required=['text'],
-            text=base_schema('string', '待翻译文本'),
-            src=base_schema('string', '源语言'),
-            tgt=base_schema('string', '目标语言'),
-            medium=base_schema('string', '介质 latex/word'),
-        ),
-        "tool_polish_paper": params_schema(
-            required=['text'],
-            text=base_schema('string', '原文'),
-            mode=base_schema('string', 'polish/condense/expand'),
-        ),
-        "tool_deai_text": params_schema(
-            required=['text'],
-            text=base_schema('string', '待去 AI 味文本'),
-            lang=base_schema('string', '语言 中文/英文'),
-        ),
-        "tool_check_logic": params_schema(
-            required=['text'],
-            text=base_schema('string', '待检查文本'),
-        ),
-        "tool_style_dna": params_schema(
-            required=['samples'],
-            samples=base_schema('string', '样本文本（多篇代表作）'),
-        ),
-        "tool_write_abstract": params_schema(
-            required=['problem'],
-            problem=base_schema('string', '研究问题'),
-            approach=base_schema('string', '方法'),
-            results=base_schema('string', '关键结果'),
-            contribution=base_schema('string', '贡献'),
-        ),
-        "tool_write_introduction": params_schema(
-            required=['question'],
-            question=base_schema('string', '研究问题'),
-            gap=base_schema('string', '研究空白'),
-            approach=base_schema('string', '方法/分析框架'),
-            contributions=base_schema('string', '贡献点'),
-        ),
-        "tool_write_literature_review": params_schema(
-            required=['papers'],
-            papers=base_schema('string', '论文列表（source_id 或元数据）'),
-            question=base_schema('string', '研究问题'),
-        ),
-        "tool_plan_paper": params_schema(
-            required=['question'],
-            question=base_schema('string', '研究问题'),
-            claims=base_schema('string', '核心声明'),
-            experiments=base_schema('string', '实验'),
-        ),
-        "tool_write_section": params_schema(
-            required=['section_plan'],
-            section_plan=base_schema('string', '节计划'),
-            evidence=base_schema('string', '可用证据'),
-        ),
-        "tool_write_paper_full": params_schema(
-            outline=base_schema('string', '章节大纲（PaperPlan JSON / 数组 / 文本行）'),
-            citations=base_schema('string', '已验证引用（source_id 列表或其元数据）'),
-            results=base_schema('string', '已验证实验结果（run_id 与指标）'),
-            evidence=base_schema('string', '其他证据'),
-            title=base_schema('string', '论文标题（可空）'),
-            language=base_schema('string', '输出语言，默认中文'),
-            min_chars=base_schema('integer', '每章最低字数，默认 1500'),
-        ),
-        "tool_reverse_outline": params_schema(
-            required=['markdown'],
-            markdown=base_schema('string', '论文 Markdown'),
-        ),
-
-        # ── B. 论文审稿/评审 ───────────────────────────────────
-        "tool_review_paper": params_schema(
-            required=['text'],
-            text=base_schema('string', '论文全文'),
-            focus=base_schema('string', '审稿关注点'),
-            strictness=base_schema('string', '严格程度 standard/strict'),
-        ),
-        "tool_classify_issues": params_schema(
-            required=['issues'],
-            issues=base_schema('string', '待分类问题清单'),
-        ),
-        "tool_rate_maturity": params_schema(
-            issues=base_schema('string', '问题清单'),
-            contributions=base_schema('string', '贡献点'),
-        ),
-        "tool_write_rebuttal": params_schema(
-            required=['review_comments'],
-            review_comments=base_schema('string', '审稿意见'),
-            paper=base_schema('string', '论文'),
-        ),
-        "tool_detect_aigc": params_schema(
-            required=['text'],
-            text=base_schema('string', '待检测文本'),
-            lang=base_schema('string', '语言'),
-        ),
-        "tool_audit_citations": params_schema(
-            required=['latex'],
-            latex=base_schema('string', 'LaTeX 正文（含 \\\\cite）'),
-            bibtex=base_schema('string', 'bibtex 条目'),
-        ),
-        "tool_detect_fraud": params_schema(
-            required=['text'],
-            text=base_schema('string', '论文文本'),
-        ),
-
-        # ── C. 学位论文 ────────────────────────────────────────
-        "tool_build_outline": params_schema(
-            required=['topic'],
-            topic=base_schema('string', '论文题目/主题'),
-            background=base_schema('string', '背景/任务书'),
-        ),
-        "tool_build_literature_pool": params_schema(
-            required=['topic'],
-            topic=base_schema('string', '主题/关键词'),
-            max_results=base_schema('integer', '每源最大返回数'),
-        ),
-        "tool_write_thesis_chapter": params_schema(
-            required=['plan'],
-            plan=base_schema('string', '章计划'),
-            evidence=base_schema('string', '证据'),
-            references=base_schema('string', '参考文献 source_id'),
-        ),
-        "tool_create_three_line_table": params_schema(
-            required=['caption', 'rows'],
-            caption=base_schema('string', '表题'),
-            rows=base_schema('array', '行数据（列表或字典列表）'),
-            columns=str_list_schema('列名'),
-        ),
-        "tool_generate_figure": params_schema(
-            fig_type=base_schema('string', 'line/scatter/bar'),
-            spec=base_schema('string', '图规格/标题'),
-            data=base_schema('string', '数据 JSON，如 {"x":[...],"y":[...]}'),
-            output=base_schema('string', '输出路径，缺省自动'),
-        ),
-        "tool_merge_drafts": params_schema(
-            required=['draft_files'],
-            draft_files=str_list_schema('章节草稿文件路径'),
-        ),
-        "tool_format_references": params_schema(
-            required=['refs'],
-            refs=base_schema('string', '参考文献（每行一条或 JSON 数组）'),
-            style=base_schema('string', 'gb/ieee/apa'),
-        ),
-        "tool_plan_defense_pptx": params_schema(
-            required=['thesis'],
-            thesis=base_schema('string', '论文内容'),
-        ),
-
-        # ── D. 数学建模/期刊图/排版 ─────────────────────────────
-        "tool_analyze_modeling_problem": params_schema(
-            required=['problem_text'],
-            problem_text=base_schema('string', '赛题文本'),
-        ),
-        "tool_formulate_model": params_schema(
+        "tool_stage_research_decision": params_schema(
             required=['analysis'],
-            analysis=base_schema('string', '问题分析'),
+            analysis=base_schema('string', '分析结果'),
         ),
-        "tool_generate_model_code": params_schema(
-            required=['plan'],
-            plan=base_schema('string', '模型方案'),
-            data=base_schema('string', '数据描述/路径'),
+        # Phase G
+        "tool_stage_paper_outline": params_schema(
+            topic=base_schema('string', '研究题目'),
+            analysis=base_schema('string', '分析结果'),
+            decision=base_schema('string', '决策'),
+            feedback=base_schema('string', '反馈'),
         ),
-        "tool_generate_flow_diagram": params_schema(
-            required=['description'],
-            description=base_schema('string', '图描述'),
-            kind=base_schema('string', 'mermaid/plantuml/dot'),
+        "tool_stage_paper_draft": params_schema(
+            required=['outline'],
+            outline=base_schema('string', '论文大纲'),
+            results=base_schema('string', '实验结果'),
+            citations=base_schema('string', '相关文献'),
+            topic_constraint=base_schema('string', '题目约束'),
+            min_words=base_schema('integer', '全文主体最小词数'),
+            max_words=base_schema('integer', '全文主体最大词数'),
+            abstract_min=base_schema('integer', '摘要最小词数'),
+            abstract_max=base_schema('integer', '摘要最大词数'),
+            intro_min=base_schema('integer', '引言最小词数'),
+            intro_max=base_schema('integer', '引言最大词数'),
+            related_min=base_schema('integer', '相关工作最小词数'),
+            related_max=base_schema('integer', '相关工作最大词数'),
+            method_min=base_schema('integer', '方法最小词数'),
+            method_max=base_schema('integer', '方法最大词数'),
+            experiment_min=base_schema('integer', '实验最小词数'),
+            experiment_max=base_schema('integer', '实验最大词数'),
+            results_min=base_schema('integer', '结果最小词数'),
+            results_max=base_schema('integer', '结果最大词数'),
+            discussion_min=base_schema('integer', '讨论最小词数'),
+            discussion_max=base_schema('integer', '讨论最大词数'),
+            limitations_min=base_schema('integer', '局限最小词数'),
+            limitations_max=base_schema('integer', '局限最大词数'),
+            conclusion_min=base_schema('integer', '结论最小词数'),
+            conclusion_max=base_schema('integer', '结论最大词数'),
         ),
-        "tool_ai_figure_prompt": params_schema(
-            required=['context'],
-            context=base_schema('string', '论文内容'),
-            palette=base_schema('string', '配色方案'),
+        "tool_stage_peer_review": params_schema(
+            required=['draft'],
+            draft=base_schema('string', '论文草稿'),
+            experiment_evidence=base_schema('string', '实验证据'),
+            topic=base_schema('string', '研究题目'),
         ),
-        "tool_check_figures": params_schema(
-            required=['paths'],
-            paths=str_list_schema('图文件路径'),
+        "tool_stage_paper_revision": params_schema(
+            required=['draft', 'reviews'],
+            draft=base_schema('string', '论文草稿'),
+            reviews=base_schema('string', '评审意见'),
+            topic_constraint=base_schema('string', '题目约束'),
         ),
-        "tool_format_tex_for_venue": params_schema(
-            required=['markdown'],
-            markdown=base_schema('string', 'Markdown 论文'),
-            venue=base_schema('string', 'ieee/nature/cncore/thesis'),
+        # Phase H
+        "tool_stage_quality_gate": params_schema(
+            revised=base_schema('string', '修订后论文'),
+            quality_threshold=base_schema('string', '质量阈值'),
         ),
-
-        # ── E. 论文复现代码生成（源自 code 子命令） ───────────────
-        "tool_gen_plan": params_schema(
-            required=['paper'],
-            paper=base_schema('string', '论文全文文本'),
+        "tool_stage_knowledge_archive": params_schema(
+            decision=base_schema('string', '决策'),
+            analysis=base_schema('string', '分析'),
+            revised=base_schema('string', '修订后论文'),
         ),
-        "tool_gen_file_list": params_schema(
-            required=['paper', 'plan'],
-            paper=base_schema('string', '论文全文文本'),
-            plan=base_schema('string', '复现计划文本'),
+        "tool_stage_export_publish": params_schema(
+            revised=base_schema('string', '修订后论文'),
+            target_conference=base_schema('string', '目标会议模板'),
+            authors=base_schema('string', '作者'),
+            bib_file=base_schema('string', '参考文献文件名'),
         ),
-        "tool_gen_tasks": params_schema(
-            required=['paper', 'plan', 'flist'],
-            paper=base_schema('string', '论文全文文本'),
-            plan=base_schema('string', '复现计划文本'),
-            flist=base_schema('string', '文件列表 JSON（FListResult 序列化）'),
-        ),
-        "tool_gen_config": params_schema(
-            required=['paper', 'plan', 'flist', 'tasks'],
-            paper=base_schema('string', '论文全文文本'),
-            plan=base_schema('string', '复现计划文本'),
-            flist=base_schema('string', '文件列表 JSON'),
-            tasks=base_schema('string', '任务列表 JSON（TasksResult 序列化）'),
-        ),
-        "tool_gen_logic_analysis": params_schema(
-            required=['paper', 'plan', 'flist', 'tasks', 'config', 'fname', 'fdesc'],
-            paper=base_schema('string', '论文全文文本'),
-            plan=base_schema('string', '复现计划文本'),
-            flist=base_schema('string', '文件列表 JSON'),
-            tasks=base_schema('string', '任务列表 JSON'),
-            config=base_schema('string', 'config.yaml 配置内容'),
-            fname=base_schema('string', '待分析文件名'),
-            fdesc=base_schema('string', '待分析文件职责描述'),
-        ),
-        "tool_gen_code": params_schema(
-            required=['paper', 'plan', 'flist', 'tasks', 'done_file_list',
-                      'todo_file_name', 'logic_analysis'],
-            paper=base_schema('string', '论文全文文本'),
-            plan=base_schema('string', '复现计划文本'),
-            flist=base_schema('string', '文件列表 JSON'),
-            tasks=base_schema('string', '任务列表 JSON'),
-            done_file_list=base_schema('string', '已完成文件列表（逗号分隔）'),
-            todo_file_name=base_schema('string', '本次要生成的文件名'),
-            logic_analysis=base_schema('string', '该文件的逻辑分析文本'),
+        "tool_stage_citation_verify": params_schema(
+            required=['tex', 'bib'],
+            tex=base_schema('string', 'LaTeX 正文'),
+            bib=base_schema('string', 'BibTeX 内容'),
         ),
     }

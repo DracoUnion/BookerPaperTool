@@ -71,11 +71,20 @@ class TestSubcommands(unittest.TestCase):
     def test_auto_research_args(self):
         args = _build_parser().parse_args(
             ["auto-research", "--project", "proj", "--goal", "goal",
-             "--max-steps", "10", "--yes"])
+             "--max-steps", "10", "--yes",
+             "--paper-min-words", "4000", "--paper-max-words", "7000"])
         self.assertEqual(args.project, "proj")
         self.assertEqual(args.goal, "goal")
         self.assertEqual(args.max_steps, 10)
         self.assertTrue(args.yes)
+        self.assertEqual(args.paper_min_words, 4000)
+        self.assertEqual(args.paper_max_words, 7000)
+
+    def test_auto_research_default_length(self):
+        """论文长度默认值保留 AutoResearchClaw 原值 5000~6500。"""
+        args = _build_parser().parse_args(["auto-research", "--goal", "g"])
+        self.assertEqual(args.paper_min_words, 5000)
+        self.assertEqual(args.paper_max_words, 6500)
 
 
 class TestModuleApi(unittest.TestCase):
