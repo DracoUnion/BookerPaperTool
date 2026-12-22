@@ -480,3 +480,58 @@ class AutoResearchAgent:
             valid=valid, missing_citations=missing,
             unused_citations=unused, issues=issues,
         )
+
+    def build_references_bib(self, citations: List[Citation]) -> str:
+        """把真实 Citation 元数据确定性拼成 BibTeX 条目（不经 LLM）。
+
+        每条一个 @article/@misc 条目；key 优先「作者姓氏(小写)+年份」，冲突
+        追加序号；按 (source_id 或 title) 去重。无 venue 时用 @misc。
+        """
+        entries: List[str] = []
+        used_keys: set = set()
+        seen: set = set()
+        for c in citations or []:
+            if not (c.title or c.source_id):
+                continue
+            dedup = (c.source_id or c.title).strip().lower()
+            if dedup in seen:
+                continue
+            seen.add(dedup)
+            key = self._bib_key(c)
+            base = key
+            n = 2
+            while key in used_keys:
+                key = f'{base}{n}'
+                n += 1
+            used_keys.add(key)
+            etype = 'article' if c.venue else 'misc'
+            lines = [f'@{etype}{{{key},']
+            if c.title:
+                lines.append(f'  title = {{{c.title}}}')
+            if c.authors:
+                lines.append(f"  author = {{{' and '.join(c.authors)}}}")
+            if c.year:
+                lines.append(f'  year = {{{c.year}}}')
+            if c.venue:
+                lines.append(f'  journal = {{{c.venue}}}')
+            if c.doi:
+                lines.append(f'  doi = {{{c.doi}}}')
+            if c.url:
+                lines.append(f'  url = {{{c.url}}}')
+            if c.source_id:
+                lines.append(f'  note = {{source_id: {c.source_id}}}')
+            lines.append('}')
+            entries.append('\n'.join(lines))
+        return '\n\n'.join(entries)
+
+    @staticmethod
+    def _bib_key(c: Citation) -> str:
+        """从 Citation 元数据派生 BibTeX key：作者姓氏(小写)+年份，否则 source_id。"""
+        last = ''
+        if c.authors:
+            last = c.authors[0].strip().split()[-1]
+        year = str(c.year) if c.year else ''
+        key = f'{last}{year}' if last else ''
+        if not key:
+            key = c.source_id or c.title or 'ref'
+        return re.sub(r'[^A-Za-z0-9_]', '', key).lower() or 'ref'

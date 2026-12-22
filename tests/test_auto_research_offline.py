@@ -153,14 +153,21 @@ class TestOfflinePipeline(unittest.TestCase):
         deliv = os.path.join(self.tmpdir, 'deliverables')
         self.assertTrue(os.path.isdir(deliv), f'deliverables 目录未生成：{deliv}')
         # 参考文献：paper.tex / references.bib 落盘，且 paper_final.md 末尾含参考文献一节
-        self.assertTrue(os.path.isfile(os.path.join(deliv, 'references.bib')), '缺少 references.bib')
+        bib_file = os.path.join(deliv, 'references.bib')
+        self.assertTrue(os.path.isfile(bib_file), '缺少 references.bib')
         self.assertTrue(os.path.isfile(os.path.join(deliv, 'paper.tex')), '缺少 paper.tex')
+        with open(bib_file, encoding='utf-8') as f:
+            bib_text = f.read()
+        # references.bib 由真实检索的 Citation 确定性组装（含 canned arXiv 条目，非 LLM 编造）
+        self.assertIn('Canned Real Paper A', bib_text, 'references.bib 未包含真实 arXiv 文献')
+        self.assertIn('2001.00001', bib_text, 'references.bib 未包含真实 source_id')
+        self.assertNotIn('smith2020', bib_text, 'references.bib 仍为 LLM 编造内容')
         paper_final = os.path.join(deliv, 'paper_final.md')
         self.assertTrue(os.path.isfile(paper_final), '缺少 paper_final.md')
         with open(paper_final, encoding='utf-8') as f:
             final_text = f.read()
         self.assertIn('## 参考文献', final_text, 'paper_final.md 未包含参考文献一节')
-        self.assertIn('smith2020', final_text, 'paper_final.md 未包含具体参考文献条目')
+        self.assertIn('Canned Real Paper A', final_text, 'paper_final.md 参考文献未含真实文献')
 
         # 真实检索应并入 Stage 4 的 candidates（canned arXiv 条目可见）
         stage4 = os.path.join(self.tmpdir, 'stage-04_literature_collect', 'output.json')

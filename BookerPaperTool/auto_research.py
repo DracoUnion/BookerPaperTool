@@ -242,6 +242,37 @@ class AutoResearchOrchestrator:
                 merged.append(c)
         return merged
 
+    def _collect_real_citations(self) -> List[Citation]:
+        """收集流水线已产生的真实文献（Stage 4 candidates 中 verified/真实来源），
+        重建为 Citation 供 Stage 22 组装 references.bib。无真实文献返回 []。"""
+        prev4 = self._load_stage_output(4, LiteratureCollectOutput)
+        cands = getattr(prev4, 'candidates', []) if prev4 else []
+        out: List[Citation] = []
+        seen: set = set()
+        for c in cands or []:
+            if not isinstance(c, dict):
+                continue
+            is_real = c.get('verified') is True or c.get('source') in ('arxiv', 'semantic_scholar')
+            if not is_real:
+                continue
+            cid = str(c.get('id') or c.get('title', '')).strip().lower()
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            out.append(Citation(
+                source_id=str(c.get('id', '')),
+                title=str(c.get('title', '')),
+                authors=list(c.get('authors', []) or []),
+                year=c.get('year'),
+                venue=str(c.get('venue', '')),
+                url=str(c.get('url', '')),
+                doi=str(c.get('doi', '')),
+                abstract=str(c.get('abstract', '')),
+                categories=list(c.get('categories', []) or []),
+                verified=True,
+            ))
+        return out
+
     def stage_literature_screen(self) -> LiteratureScreenOutput:
         prev4 = self._load_stage_output(4, LiteratureCollectOutput)
         return self.agent.stage_literature_screen(
@@ -449,10 +480,15 @@ class AutoResearchOrchestrator:
             target_conference=getattr(self.args, 'target_conference', 'neurips_2025') or 'neurips_2025',
             authors='Anonymous',
         )
+        # 用真实文献确定性组装 references_bib（替代 LLM 编造）；无真实文献时降级保留 LLM 结果
+        real_cits = self._collect_real_citations()
+        if real_cits:
+            res.references_bib = self.agent.build_references_bib(real_cits)
+            logger.info('Stage 22 用 %d 条真实文献组装 references.bib', len(real_cits))
         # 打包 deliverables 目录
         deliverables = path.join(self.pj_dir, 'deliverables')
         os.makedirs(deliverables, exist_ok=True)
-        # 写出 LaTeX 源码与 BibTeX 参考文献（LLM 生成内容，直接取自模型字段）
+        # 写出 LaTeX 源码与 BibTeX 参考文献（直接取自模型字段；references_bib 优先为真实文献）
         if res.paper_tex:
             write_text(path.join(deliverables, 'paper.tex'), res.paper_tex)
             res.paper_tex_path = 'deliverables/paper.tex'
