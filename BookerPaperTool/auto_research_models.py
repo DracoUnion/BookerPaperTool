@@ -1,5 +1,5 @@
 from typing import List, Dict, Any, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 # ═════════════════════════════════════════════════════════════════════
@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 class StageResult(BaseModel):
     """单个阶段执行结果的基类。"""
-    stage: str = Field(..., description="阶段名称，如 TOPIC_INIT")
+    stage: str = Field("", description="阶段名称（由编排器/agent 填充，LLM 输出可省略）")
     status: str = Field("done", description="执行状态：done/failed/skipped")
     artifacts: List[str] = Field(default_factory=list, description="产出文件相对路径")
     error: str = Field("", description="错误信息，成功时为空")
@@ -149,6 +149,12 @@ class ResearchDecisionOutput(StageResult):
     justification: str = Field("", description="决策理由")
     evidence: str = Field("", description="支撑证据")
     next_actions: List[str] = Field(default_factory=list, description="后续动作")
+
+    @field_validator('decision')
+    @classmethod
+    def _norm_decision(cls, v: str) -> str:
+        """归一 decision 为小写，兼容 LLM 输出的大写 PROCEED/PIVOT/ITERATE。"""
+        return (v or 'proceed').strip().lower()
 
 
 # ═════════════════════════════════════════════════════════════════════
