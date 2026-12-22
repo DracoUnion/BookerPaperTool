@@ -143,13 +143,18 @@ class TextbookMixin:
         return prob
 
     def _collect_hdls(self, res_callback=None, write_callback=None) -> None:
-        save_step = max(min(len(self.hdls) // 5, 100), 1)
+        save_step = max(min(len(self.hdls) // 5, 100, 1), 1)
         for i, h in enumerate(self.hdls):
             r = h.result()
             if res_callback: res_callback(r)
             if write_callback and (i % save_step == 0 or i == len(self.hdls) - 1):
                 write_callback()
         self.hdls = []
+
+    @staticmethod
+    def _strip_virtual_suffix(name: str) -> str:
+        """去掉虚拟文件名的 #chunk_idx 后缀，还原原始素材名。"""
+        return name.rsplit('#', 1)[0] if '#' in name else name
 
 
 class TextbookOrchestrator(TextbookMixin):
@@ -192,11 +197,12 @@ class TextbookOrchestrator(TextbookMixin):
 
     def step_ext_concepts(self, paper_briefs: Dict[str, str]) -> List[PaperConcepts]:
         logger.info('[2] 生成概念卡片')
-        concepts = [None] * len(paper_briefs)
+        # 扁平化后的虚拟文件元数据列表：[PaperConcepts(paper='a.pdf#0', ...), ...]
+        concept_cards: List[PaperConcepts] = []
 
         def res_callback(tpl):
-            idx, r = tpl
-            concepts[idx] = r
+            idx, card_list = tpl
+            concept_cards.extend(card_list)
 
         for i, fname in enumerate(paper_briefs):
             h = self.pool.submit(self._tr_ext_concepts, i, fname)
@@ -205,20 +211,28 @@ class TextbookOrchestrator(TextbookMixin):
                 self._collect_hdls(res_callback)
         self._collect_hdls(res_callback)
 
-        return concepts
+        return concept_cards
 
-    def _tr_ext_concepts(self, i: int, fname: str) -> Tuple[int, PaperConcepts]:
+    def _tr_ext_concepts(self, i: int, fname: str) -> Tuple[int, List[PaperConcepts]]:
         logger.info(f'[2] 抽取论文 {fname} 的概念卡片')
         text = self.agent.read_paper(fname)
         cache_fname = path.join(
             self.asset_dir,
             'ccpt_' + fname.replace('/', '----').replace(':', '-') +  '.yaml'
         )
-        r = read_yaml_model(cache_fname, PaperConcepts)
-        if r is None:
-            r = self.agent.ext_concepts(fname, text)
-            write_yaml_model(cache_fname, r)
-        return i, r
+        desc_list = read_yaml_model(cache_fname, List[PaperConcepts])
+        if desc_list is None:
+            chunk_results = self.agent.ext_concepts(fname, text)
+            desc_list = []
+            for chunk_idx, chunk_res in enumerate(chunk_results):
+                if len(chunk_results) == 1:
+                    virtual_name = fname
+                else:
+                    virtual_name = f'{fname}#{chunk_idx}'
+                chunk_res.paper = virtual_name
+                desc_list.append(chunk_res)
+            write_yaml_model(cache_fname, desc_list)
+        return i, desc_list
 
     # ── 3.5 分 part 跨论文 claim 验证与负面知识 ────────────
 
@@ -277,7 +291,7 @@ class TextbookOrchestrator(TextbookMixin):
         concepts: List[PaperConcepts],
         chunk_size: int,
     ) -> Tuple[int, List[PaperConcepts], List[NegativeKnowledge], List[Dict[str, Any]]]:
-        cards_pt = [c for c in concepts if path.basename(c.paper) in set(part.papers)]
+        cards_pt = [c for c in concepts if path.basename(TextbookMixin._strip_virtual_suffix(c.paper)) in set(part.papers)]
         logger.info(f'[3.5] 验证 part {part.no}（{len(cards_pt)} 张卡片，块大小 {chunk_size}）')
         verified, negs, unres = self.agent.verify_claims(cards_pt, chunk_size=chunk_size)
         return i, verified, negs, unres
@@ -363,7 +377,7 @@ class TextbookOrchestrator(TextbookMixin):
         ch_fnames_set = set(ch_fnames)
         ch_cards = [
             c for c in concept_cards
-            if path.basename(c.paper) in ch_fnames_set
+            if path.basename(TextbookMixin._strip_virtual_suffix(c.paper)) in ch_fnames_set
         ]
         outline = self.agent.gen_ch_outline(ch_fnames, ch_cards)
         for _ in range(self.check):
@@ -423,20 +437,20 @@ class TextbookOrchestrator(TextbookMixin):
     @staticmethod
     def _cards_ch_outline(outline: OutlineChapter, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            path.basename(s.paper)
+            path.basename(TextbookMixin._strip_virtual_suffix(s.paper))
             for n in outline.nodes
             for s in n.src
         }
-        return [c for c in cards if path.basename(c.paper) in papers]
+        return [c for c in cards if path.basename(TextbookMixin._strip_virtual_suffix(c.paper)) in papers]
 
     @staticmethod
     def _cards_ch_detail(detail: ChapterDetail, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            path.basename(s.paper)
+            path.basename(TextbookMixin._strip_virtual_suffix(s.paper))
             for u in detail.units
             for s in u.sources
         }
-        return [c for c in cards if path.basename(c.paper) in papers]
+        return [c for c in cards if path.basename(TextbookMixin._strip_virtual_suffix(c.paper)) in papers]
 
     def _tr_gen_detail(self, i: int, outline: List[OutlineChapter], concept_cards: List[PaperConcepts]) -> Tuple[int, ChapterDetail]:
         logger.info(f'[5] 编写第{i+1}章细纲')
@@ -627,6 +641,8 @@ def reg_subparser(subparsers):
     parser.add_argument('--threads', type=int, default=8, help='线程数')
     parser.add_argument('--check', type=int, default=3, help='校验次数')
     parser.add_argument('-pl', '--part-limit', type=int, default=50, help='部分大小')
+    parser.add_argument('-tl', '--text-limit', type=int, default=35_000, help='单次提示中素材长度上限')
+    parser.add_argument('-to', '--text-overlap', type=int, default=500, help='每个分块的素材重叠量')
     parser.add_argument('-vc', '--verify-claims', action='store_true',
                        help='是否执行跨论文 claim 验证与负面知识汇总（关闭则跳过，附录为空）')
     parser.add_argument('--verify-chunk', type=int, default=15,

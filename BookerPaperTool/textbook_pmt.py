@@ -83,10 +83,9 @@ CONCEPT_EXT_PMT = '''
 7.  JSON 格式输出，注意输出包含在三个反引号（```）中。
 8.  对每个 `findings[*]` 和 `theorems[*]`，必须填写 `claim`、`evidence`、`conditions`、`failure_modes`、`verification_status`、`confidence`。没有代码链接或独立复现证据的，`verification_status` 一律填 `unverified`，`confidence` 一律填 `low`，不得写成 `reproduced`。
 9.  如果素材中有作者明确承认的局限、消融失败或反例，将其写入 `negative_knowledge` 数组，`status` 填 `boundary_only` 或 `refuted`；没有则为空数组。
+10. 注意素材有可能因超长而分块，本块从第 {start_page} 页开始。输出的所有 `page` 字段必须使用相对于原始素材的绝对页码（即本块内的页号加上 {start_page}），不要只输出本块内的相对页码。该页码会随概念卡片一直传递到后续大纲和细纲阶段，用于定位素材位置。
 
 ## 格式
-
-```
 {
     "desc": "该素材提出 ...",
     "concepts": [

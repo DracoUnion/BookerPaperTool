@@ -6,6 +6,7 @@ textbook_agent.py —— 封装 textbook 的独立 LLM 调用。
 
 import yaml
 import json
+import json_repair
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from os import path
@@ -119,25 +120,89 @@ class TextbookAgent(ToolsMixin):
     # 一、概念卡片：单篇论文拆解
     # ============================================================
 
-    def ext_concepts(self, paper_name: str, paper: str) -> PaperConcepts:
-        """从单篇论文中抽取核心概念/方法/定理/发现，形成概念卡片。"""
-        cache_fname = path.join(
-            self.asset_dir,
-            'ccpt_' + gen_objs_md5(paper) + '.yaml'
-        )
-        r = read_yaml_model(cache_fname, PaperConcepts)
-        if r: return r
-        prompt = render_prompt(
-            CONCEPT_EXT_PMT,
-            paper=paper, pname=paper_name,
-        )
-        r: PaperConcepts = self._json(
-            PaperConcepts,
-            prompt, self.model, self.args,
-        )
-        r.paper = paper_name
-        write_yaml_model(cache_fname, r)
-        return r
+    def ext_concepts(self, paper_name: str, paper: str) -> List[PaperConcepts]:
+        """从单篇论文中抽取核心概念/方法/定理/发现，形成概念卡片。
+
+        每个分块产出一个独立的 PaperConcepts，不再将多个分块合并为一个大包。
+        相邻分块之间对重复符号（概念名/方法名/定理名/发现名）做去重。
+        调用方可根据返回列表下标构造虚拟文件名 {paper_name}#{chunk_idx}。
+        """
+        results: List[PaperConcepts] = []
+
+        def parse_output(s):
+            data = json_repair.loads(ext_code_block(s))
+            if isinstance(data, list):
+                # LLM 有时直接返回列表（如只输出 concepts 数组），兼容处理
+                if data:
+                    first = data[0]
+                    if isinstance(first, dict):
+                        first['paper'] = paper_name
+                        return PaperConcepts(**first)
+                return PaperConcepts(
+                    desc="", concepts=[], methods=[], theorems=[],
+                    findings=[], paper=paper_name, negative_knowledge=[],
+                )
+            if isinstance(data, dict):
+                data.setdefault('paper', paper_name)
+            return PaperConcepts(**data)
+
+        step = self.args.text_limit - self.args.text_overlap
+        start_page = 1
+        seen_symbols: set = set()
+        chunk_idx = 0
+        for i in range(0, len(paper), step):
+            chunk = paper[i: i + self.args.text_limit]
+            cache_fname = path.join(
+                self.asset_dir,
+                'ccpt_' + gen_objs_md5(paper_name, chunk) + '.yaml'
+            )
+            chunk_res = read_yaml_model(cache_fname, PaperConcepts)
+            if not chunk_res:
+                prompt = render_prompt(
+                    CONCEPT_EXT_PMT,
+                    paper=chunk, pname=paper_name,
+                    start_page=str(start_page)
+                )
+                chunk_res: PaperConcepts = self.llm.ask_chatgpt_retry(
+                    prompt, self.model, self.args,
+                    parse_output=parse_output,
+                )
+                write_yaml_model(cache_fname, chunk_res)
+
+            # 相邻块去重：按符号名去重，避免同一符号在多个块中重复出现
+            deduped_concepts = []
+            for c in chunk_res.concepts:
+                key = c.name
+                if key not in seen_symbols:
+                    seen_symbols.add(key)
+                    deduped_concepts.append(c)
+            deduped_methods = []
+            for m in chunk_res.methods:
+                key = m.name
+                if key not in seen_symbols:
+                    seen_symbols.add(key)
+                    deduped_methods.append(m)
+            deduped_theorems = []
+            for t in chunk_res.theorems:
+                key = t.name
+                if key not in seen_symbols:
+                    seen_symbols.add(key)
+                    deduped_theorems.append(t)
+            deduped_findings = []
+            for f in chunk_res.findings:
+                key = f.name
+                if key not in seen_symbols:
+                    seen_symbols.add(key)
+                    deduped_findings.append(f)
+            chunk_res.concepts = deduped_concepts
+            chunk_res.methods = deduped_methods
+            chunk_res.theorems = deduped_theorems
+            chunk_res.findings = deduped_findings
+
+            results.append(chunk_res)
+            start_page += chunk.count('\n')
+            chunk_idx += 1
+        return results
 
     def verify_claims(
         self,
