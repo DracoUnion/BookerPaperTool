@@ -5,7 +5,7 @@ import os
 
 from . import __version__
 from . import (
-    textbook, textbook_any, code, auto_research,
+    textbook, code, auto_research,
 )
 
 
@@ -73,7 +73,6 @@ def main():
     subparsers = parser.add_subparsers()
 
     textbook.reg_subparser(subparsers)
-    textbook_any.reg_subparser(subparsers)
     code.reg_subparser(subparsers)
     auto_research.reg_subparser(subparsers)
 
