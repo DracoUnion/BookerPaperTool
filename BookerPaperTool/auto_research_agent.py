@@ -108,7 +108,7 @@ class AutoResearchAgent:
                          domains: str = 'machine-learning') -> TopicInitOutput:
         return self._call(
             TOPIC_INIT_PMT, TopicInitOutput, 'topic_init',
-            topic=topic or self.args.topic or self.args.goal,
+            topic=topic or self.args.topic,
             domains=domains,
         )
 
@@ -116,7 +116,7 @@ class AutoResearchAgent:
                                 constraints: str = '') -> ProblemDecomposeOutput:
         return self._call(
             PROBLEM_DECOMPOSE_PMT, ProblemDecomposeOutput, 'problem_decompose',
-            topic=topic or self.args.topic or self.args.goal,
+            topic=topic or self.args.topic,
             smart_goal=smart_goal,
             constraints=constraints,
         )
@@ -129,7 +129,7 @@ class AutoResearchAgent:
                               problem_tree: str = '') -> SearchStrategyOutput:
         return self._call(
             SEARCH_STRATEGY_PMT, SearchStrategyOutput, 'search_strategy',
-            topic=topic or self.args.topic or self.args.goal,
+            topic=topic or self.args.topic,
             problem_tree=problem_tree,
         )
 
@@ -137,7 +137,7 @@ class AutoResearchAgent:
                                  plan_text: str = '') -> LiteratureCollectOutput:
         return self._call(
             LITERATURE_COLLECT_PMT, LiteratureCollectOutput, 'literature_collect',
-            topic=topic or self.args.topic or self.args.goal,
+            topic=topic or self.args.topic,
             plan_text=plan_text,
         )
 
@@ -147,7 +147,7 @@ class AutoResearchAgent:
                                 candidates_text: str = '') -> LiteratureScreenOutput:
         return self._call(
             LITERATURE_SCREEN_PMT, LiteratureScreenOutput, 'literature_screen',
-            topic=topic or self.args.topic or self.args.goal,
+            topic=topic or self.args.topic,
             domains=domains,
             quality_threshold=quality_threshold,
             candidates_text=candidates_text,
@@ -167,7 +167,7 @@ class AutoResearchAgent:
                         cards_context: str = '') -> SynthesisOutput:
         return self._call(
             SYNTHESIS_PMT, SynthesisOutput, 'synthesis',
-            topic=topic or self.args.topic or self.args.goal,
+            topic=topic or self.args.topic,
             cards_context=cards_context,
         )
 
@@ -192,7 +192,7 @@ class AutoResearchAgent:
                               metric: str = 'primary_metric') -> CodeGenerationOutput:
         return self._call(
             CODE_GENERATION_PMT, CodeGenerationOutput, 'code_generation',
-            topic=topic or self.args.topic or self.args.goal,
+            topic=topic or self.args.topic,
             exp_plan=exp_plan,
             metric=metric,
         )
@@ -250,13 +250,13 @@ class AutoResearchAgent:
                             ) -> PaperOutlineOutput:
         return self._call(
             PAPER_OUTLINE_PMT, PaperOutlineOutput, 'paper_outline',
-            topic=topic or self.args.topic or self.args.goal,
+            topic=topic or self.args.topic,
             analysis=analysis, decision=decision, feedback=feedback,
         )
 
     def stage_paper_draft(self, outline: str = '', results: str = '',
                           citations: str = '', topic_constraint: str = '',
-                          min_words: int = 5000, max_words: int = 6500,
+                          min_words: int = 8000, max_words: int = 10000,
                           abstract_min: int = 150, abstract_max: int = 250,
                           intro_min: int = 800, intro_max: int = 1000,
                           related_min: int = 600, related_max: int = 800,
@@ -294,7 +294,7 @@ class AutoResearchAgent:
             PEER_REVIEW_PMT, PeerReviewOutput, 'peer_review',
             draft=draft,
             experiment_evidence=experiment_evidence,
-            topic=topic or self.args.topic or self.args.goal,
+            topic=topic or self.args.topic,
         )
 
     def stage_paper_revision(self, draft: str = '', reviews: str = '',

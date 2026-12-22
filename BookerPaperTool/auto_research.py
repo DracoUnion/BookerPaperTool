@@ -85,7 +85,7 @@ class AutoResearchOrchestrator:
         # 论文长度（命令行传入，默认 AutoResearchClaw 原值 5000~6500）
         self.paper_min_words = getattr(args, 'paper_min_words', 5000)
         self.paper_max_words = getattr(args, 'paper_max_words', 6500)
-        self.topic = getattr(args, 'topic', '') or getattr(args, 'goal', '')
+        self.topic = getattr(args, 'topic', '')
 
     # ── 状态辅助 ──────────────────────────────────────────────
 
@@ -591,12 +591,11 @@ def auto_research_handle(args) -> StageResult:
 def reg_subparser(subparsers):
     p = subparsers.add_parser(
         'auto-research', help='端到端自动论文生产流水线（23 阶段：题目→文献→实验→论文→交付包）')
+    p.add_argument('topic', nargs='?', default='', help='研究题目（位置参数，与 --goal 合并）')
     p.add_argument('--project', default='auto_research', help='项目工作目录（也作断点续传根目录）')
-    p.add_argument('--topic', default='', help='研究题目（与 --goal 等价）')
-    p.add_argument('--goal', default='', help='研究目标/题目')
     p.add_argument('--max-steps', type=int, default=60, help='阶段执行上限（默认 60）')
-    p.add_argument('--paper-min-words', type=int, default=5000, help='论文主体最小词数（默认 5000）')
-    p.add_argument('--paper-max-words', type=int, default=6500, help='论文主体最大词数（默认 6500）')
+    p.add_argument('--paper-min-words', type=int, default=8000, help='论文主体最小词数（默认 8000）')
+    p.add_argument('--paper-max-words', type=int, default=10000, help='论文主体最大词数（默认 10000）')
     p.add_argument('--target-conference', default='neurips_2025', help='目标会议模板（默认 neurips_2025）')
     p.add_argument('--yes', action='store_true', help='自动通过所有审批点（全自动模式，不强制人工干预）')
     p.add_argument('--from-stage', type=int, default=1, help='断点续传起始阶段编号（默认 1）')

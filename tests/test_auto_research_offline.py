@@ -22,8 +22,8 @@ from BookerPaperTool import auto_research_agent as agent_mod
 
 def _make_args(**kw):
     base = dict(
-        project=None, topic="测试题目：基于扩散模型的图像去噪", goal="",
-        max_steps=60, paper_min_words=5000, paper_max_words=6500,
+        project=None, topic="测试题目：基于扩散模型的图像去噪",
+        max_steps=60, paper_min_words=8000, paper_max_words=10000,
         target_conference="neurips_2025", yes=True,
         from_stage=1, to_stage=23, max_pivots=2, debug=False,
         model="m", key="k", retry=1, temp=0.0, top_p=None,
