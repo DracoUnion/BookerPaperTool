@@ -82,7 +82,14 @@ def _fake_call(self, pmt, out_model, cache_tag, *, max_tokens=None, **kw):
     if name == 'KnowledgeArchiveOutput':
         return out_model(stage='KNOWLEDGE_ARCHIVE', status='done', lessons=[], reproducibility_notes='', future_work='')
     if name == 'ExportPublishOutput':
-        return out_model(stage='EXPORT_PUBLISH', status='done', paper_md_path='deliverables/paper_final.md', paper_tex_path='deliverables/paper.tex', bib_path='deliverables/references.bib', deliverables_dir='deliverables', manifest={})
+        return out_model(
+            stage='EXPORT_PUBLISH', status='done',
+            paper_tex='\\documentclass{article}\n\\begin{document}\\cite{smith2020}\\end{document}',
+            references_bib='@inproceedings{smith2020,\n  title = {A Test Paper},\n  year = {2020}\n}',
+            paper_md_path='deliverables/paper_final.md',
+            paper_tex_path='deliverables/paper.tex',
+            bib_path='deliverables/references.bib',
+            deliverables_dir='deliverables', manifest={})
     if name == 'CitationVerifyOutput':
         return out_model(stage='CITATION_VERIFY', status='done', verified_citations=[], removed_citations=[], verification_report='ok')
     return out_model(stage='UNKNOWN', status='done')
@@ -111,6 +118,15 @@ class TestOfflinePipeline(unittest.TestCase):
         # deliverables 应该被打包
         deliv = os.path.join(self.tmpdir, 'deliverables')
         self.assertTrue(os.path.isdir(deliv), f'deliverables 目录未生成：{deliv}')
+        # 参考文献：paper.tex / references.bib 落盘，且 paper_final.md 末尾含参考文献一节
+        self.assertTrue(os.path.isfile(os.path.join(deliv, 'references.bib')), '缺少 references.bib')
+        self.assertTrue(os.path.isfile(os.path.join(deliv, 'paper.tex')), '缺少 paper.tex')
+        paper_final = os.path.join(deliv, 'paper_final.md')
+        self.assertTrue(os.path.isfile(paper_final), '缺少 paper_final.md')
+        with open(paper_final, encoding='utf-8') as f:
+            final_text = f.read()
+        self.assertIn('## 参考文献', final_text, 'paper_final.md 未包含参考文献一节')
+        self.assertIn('smith2020', final_text, 'paper_final.md 未包含具体参考文献条目')
 
         # 每个阶段目录都应有 output.json
         from BookerPaperTool.auto_research_agent import STAGE_NAMES

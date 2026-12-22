@@ -243,6 +243,8 @@ class KnowledgeArchiveOutput(StageResult):
 
 class ExportPublishOutput(StageResult):
     """Stage 22: EXPORT_PUBLISH 导出发布。"""
+    paper_tex: str = Field("", description="LaTeX 源码（LLM 生成，含 \\cite 引用）")
+    references_bib: str = Field("", description="BibTeX 参考文献内容（LLM 生成）")
     paper_md_path: str = Field("", description="Markdown 路径")
     paper_tex_path: str = Field("", description="LaTeX 路径")
     bib_path: str = Field("", description="BibTeX 路径")

@@ -392,15 +392,14 @@ class AutoResearchOrchestrator:
         # 打包 deliverables 目录
         deliverables = path.join(self.pj_dir, 'deliverables')
         os.makedirs(deliverables, exist_ok=True)
-        stage_22_dir = self._stage_dir(22)
-        tex_src = path.join(stage_22_dir, 'paper.tex')
-        bib_src = path.join(stage_22_dir, 'references_bib.md')
-        if path.isfile(tex_src):
-            write_text(path.join(deliverables, 'paper.tex'), read_text(tex_src))
+        # 写出 LaTeX 源码与 BibTeX 参考文献（LLM 生成内容，直接取自模型字段）
+        if res.paper_tex:
+            write_text(path.join(deliverables, 'paper.tex'), res.paper_tex)
             res.paper_tex_path = 'deliverables/paper.tex'
-        if path.isfile(bib_src):
-            write_text(path.join(deliverables, 'references.bib'), read_text(bib_src))
+        if res.references_bib:
+            write_text(path.join(deliverables, 'references.bib'), res.references_bib)
             res.bib_path = 'deliverables/references.bib'
+        # paper_final.md 优先取 stage-19 修订稿，其次 stage-17 草稿
         paper_md = None
         for cand in [self._stage_output_path(19), self._stage_output_path(17)]:
             try:
@@ -411,6 +410,9 @@ class AutoResearchOrchestrator:
                     break
             except Exception:
                 continue
+        # 在正文末尾补上参考文献一节，确保输出论文包含参考文献
+        if paper_md and res.references_bib:
+            paper_md = paper_md.rstrip() + '\n\n## 参考文献\n\n' + res.references_bib.strip()
         if paper_md:
             write_text(path.join(deliverables, 'paper_final.md'), paper_md)
             res.paper_md_path = 'deliverables/paper_final.md'
@@ -432,8 +434,8 @@ class AutoResearchOrchestrator:
     def stage_citation_verify(self) -> CitationVerifyOutput:
         prev22 = self._load_stage_output(22, ExportPublishOutput)
         return self.agent.stage_citation_verify(
-            tex=getattr(prev22, 'paper_tex_path', '') if prev22 else '',
-            bib=getattr(prev22, 'bib_path', '') if prev22 else '',
+            tex=getattr(prev22, 'paper_tex', '') if prev22 else '',
+            bib=getattr(prev22, 'references_bib', '') if prev22 else '',
         )
 
     # ── 状态文本快捷属性（供写作阶段读取） ────────────────────
