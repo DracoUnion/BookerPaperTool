@@ -555,14 +555,16 @@ class TextbookAgent(ToolsMixin):
         self,
         i: int,
         detail: ChapterDetail,
-        outline: List[OutlineChapter],
+        outline_curr: OutlineChapter,
+        outline_prev: OutlineChapter,
+        outline_next: OutlineChapter,
         paper_desc: List[PaperConcepts],
         problem: str,
     ) -> ChapterDetail:
         """根据问题描述（problem）修正第 i 章的章节细纲。"""
         cache_fname = path.join(
             self.asset_dir,
-            'detail_fix_' + gen_objs_md5(detail, outline, paper_desc, problem) + '.yaml',
+            'detail_fix_' + gen_objs_md5(detail, outline_curr, paper_desc, problem) + '.yaml',
         )
         r = read_yaml_model(cache_fname, ChapterDetail)
         if r: return r
@@ -570,7 +572,9 @@ class TextbookAgent(ToolsMixin):
             DETAIL_FIX_PMT,
             i=str(i + 1),
             detail=json_dump_model(detail),
-            outline=json_dump_model(outline),
+            outline_curr=json_dump_model(outline_curr),
+            outline_prev=json_dump_model(outline_prev),
+            outline_next=json_dump_model(outline_next),
             paper_desc=json_dump_model(paper_desc),
             problem=problem,
         )
