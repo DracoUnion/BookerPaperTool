@@ -470,7 +470,7 @@ class TextbookOrchestrator(TextbookMixin):
                 logger.info(f'[5] 细纲 {i+1} 校验通过')
                 break
             logger.warn(f'[5] 细纲 {i+1} 校验失败：\n{prob}')
-            detail = self.agent.fix_detail(i, detail, outline, concept_cards, prob)
+            detail = self.agent.fix_detail(i, detail, outline, cards_ch, prob)
 
         write_yaml_model(cache_fname, detail)
         return i, detail
