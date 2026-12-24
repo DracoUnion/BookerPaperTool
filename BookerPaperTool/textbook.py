@@ -464,9 +464,13 @@ class TextbookOrchestrator(TextbookMixin):
         outline_prev = None if i == 0 else outline[i - 1]
         outline_next = None if i == len(outline) - 1 else outline[i + 1]
         anls = self.agent.gen_concept_anls_detail(
-            i, outline, cards_ch
+            i, outline_curr, 
+            outline_prev, outline_next, cards_ch,
         )
-        rest = self.agent.gen_rest_detail(i, outline, anls, cards_ch)
+        rest = self.agent.gen_rest_detail(
+            i, outline_curr, outline_prev, 
+            outline_next, anls, cards_ch
+        )
         detail = ChapterDetail(no=i+1, **anls.dict(), **rest.dict())
 
         for _ in range(self.check):
@@ -475,7 +479,11 @@ class TextbookOrchestrator(TextbookMixin):
                 logger.info(f'[5] 细纲 {i+1} 校验通过')
                 break
             logger.warn(f'[5] 细纲 {i+1} 校验失败：\n{prob}')
-            detail = self.agent.fix_detail(i, detail, outline, cards_ch, prob)
+            detail = self.agent.fix_detail(
+                i, detail, outline_curr, 
+                outline_prev, outline_next,
+                cards_ch, prob
+            )
 
         write_yaml_model(cache_fname, detail)
         return i, detail
