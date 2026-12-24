@@ -460,7 +460,12 @@ class TextbookOrchestrator(TextbookMixin):
             return i, d
 
         cards_ch = self._cards_ch_outline(outline[i], concept_cards)
-        anls = self.agent.gen_concept_anls_detail(i, outline, cards_ch)
+        outline_curr = outline[i]
+        outline_prev = None if i == 0 else outline[i - 1]
+        outline_next = None if i == len(outline) - 1 else outline[i + 1]
+        anls = self.agent.gen_concept_anls_detail(
+            i, outline, cards_ch
+        )
         rest = self.agent.gen_rest_detail(i, outline, anls, cards_ch)
         detail = ChapterDetail(no=i+1, **anls.dict(), **rest.dict())
 

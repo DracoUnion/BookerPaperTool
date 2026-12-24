@@ -502,20 +502,24 @@ class TextbookAgent(ToolsMixin):
     def gen_concept_anls_detail(
         self,
         i: int,
-        outline: List[OutlineChapter],
+        outline_curr: OutlineChapter,
+        outline_prev: OutlineChapter,
+        outline_next: OutlineChapter,
         paper_desc: List[PaperConcepts],
     ) -> ConceptAnlsResult:
         """针对第 i 章做概念分析，产出知识单元（ConceptUnit）列表。"""
         cache_fname = path.join(
             self.asset_dir,
-            'detail_ccpt_' + gen_objs_md5(outline, paper_desc, i) + '.yaml',
+            'detail_ccpt_' + gen_objs_md5(outline_curr, paper_desc, i) + '.yaml',
         )
         r = read_yaml_model(cache_fname, ConceptAnlsResult)
         if r: return r
         prompt = render_prompt(
             CONCEPT_ANLS_DETAIL_PMT,
             i=str(i + 1),
-            outline=json_dump_model(outline),
+            outline_curr=json_dump_model(outline_curr),
+            outline_prev=json_dump_model(outline_prev),
+            outline_next=json_dump_model(outline_next),
             paper_desc=json_dump_model(paper_desc),
         )
         r = self._json(ConceptAnlsResult, prompt, self.model, self.args)
