@@ -529,21 +529,25 @@ class TextbookAgent(ToolsMixin):
     def gen_rest_detail(
         self,
         i: int,
-        outline: List[OutlineChapter],
+        outline_curr: OutlineChapter,
+        outline_prev: OutlineChapter,
+        outline_next: OutlineChapter,
         detail: ConceptAnlsResult,
         paper_desc: List[PaperConcepts],
     ) -> RestDetailResult:
         """基于概念分析结果生成第 i 章其余内容（目标/概念图/类比/小结/习题）。"""
         cache_fname = path.join(
             self.asset_dir,
-            'detail_rest_' + gen_objs_md5(outline, detail, paper_desc, i) + '.yaml',
+            'detail_rest_' + gen_objs_md5(outline_curr, detail, paper_desc, i) + '.yaml',
         )
         r = read_yaml_model(cache_fname, RestDetailResult)
         if r: return r
         prompt = render_prompt(
             REST_DETAIL_PMT,
             i=str(i + 1),
-            outline=json_dump_model(outline),
+            outline_curr=json_dump_model(outline_curr),
+            outline_prev=json_dump_model(outline_prev),
+            outline_next=json_dump_model(outline_next),
             detail=json_dump_model(detail),
             paper_desc=json_dump_model(paper_desc),
         )
