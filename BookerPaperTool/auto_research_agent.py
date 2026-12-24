@@ -68,7 +68,7 @@ class AutoResearchAgent:
 
     def __init__(self, args):
         self.args = args
-        self.model = args.model
+        self.model = args.oai_model
         self.llm = OpenAIClient.from_args(self.args)
         self.pj_dir = path.abspath(getattr(args, 'project', None) or 'auto_research')
         os.makedirs(self.pj_dir, exist_ok=True)

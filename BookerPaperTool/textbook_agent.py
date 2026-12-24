@@ -34,7 +34,7 @@ class TextbookAgent(ToolsMixin):
         """初始化工具集：保存参数、配置 OpenAI、并创建项目输出目录。"""
         super(ToolsMixin, self).__init__()
         self.args = args
-        self.model = args.model
+        self.model = args.oai_model
         self.llm = OpenAIClient.from_args(args)
         self.pj_dir = (
             path.dirname(args.dir) + '_textbook'
