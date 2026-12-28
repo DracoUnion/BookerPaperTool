@@ -291,10 +291,7 @@ class TextbookOrchestrator(TextbookMixin):
         concepts: List[PaperConcepts],
         chunk_size: int,
     ) -> Tuple[int, List[PaperConcepts], List[NegativeKnowledge], List[Dict[str, Any]]]:
-        cards_pt = [
-            c for c in concepts 
-            if path.basename(self.strip_vsuff(c.paper)) in set(part.papers)
-        ]
+        cards_pt = self._cards_in_part(part, concepts)
         logger.info(f'[3.5] 验证 part {part.no}（{len(cards_pt)} 张卡片，块大小 {chunk_size}）')
         verified, negs, unres = self.agent.verify_claims(cards_pt, chunk_size=chunk_size)
         return i, verified, negs, unres
@@ -326,7 +323,9 @@ class TextbookOrchestrator(TextbookMixin):
             no, chs_pt = res
             chs[no] = chs_pt
         for i, pt in enumerate(parts):
-            paper_fnames_pt = {p for p in pt.papers}
+            paper_fnames_pt = {
+                path.basename(p) for p in pt.papers
+            }
             paper_briefs_pt = {
                 k:v for k, v in paper_briefs.items()
                 if path.basename(k) in paper_fnames_pt
@@ -436,6 +435,16 @@ class TextbookOrchestrator(TextbookMixin):
 
         write_yaml_model(path.join(self.asset_dir, 'details.yaml'), details)
         return details
+
+    @staticmethod
+    def _cards_in_part(part: PartClus, cards: List[PaperConcepts]) -> List[PaperConcepts]:
+        papers = {
+            path.basename(p) for p in part.papers
+        }
+        return [
+            c for c in cards
+            if path.basename(__class__.strip_vsuff(c.paper)) in papers
+        ]
 
     @staticmethod
     def _cards_in_outline(outline: OutlineChapter, cards: List[PaperConcepts]) -> List[PaperConcepts]:
