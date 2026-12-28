@@ -12,6 +12,7 @@ import unittest
 from argparse import Namespace
 
 import numpy as np
+from sklearn.preprocessing import normalize
 
 from BookerPaperTool.textbook_part_cluster import (
     PART_CLUSTER_VERSION,
@@ -95,6 +96,25 @@ class TestPartClusterBasic(unittest.TestCase):
             [(pt.no, pt.papers) for pt in p1],
             [(pt.no, pt.papers) for pt in p2],
         )
+
+    def test_split_label_collision_no_loss(self):
+        # 回归（TB-PART-CLUSTER-001 生产事故）：超大簇拆分产生的新标签若从 0 开始，
+        # 会与后续保留组的原标签冲突并覆盖其块，导致整块论文丢失。
+        c = PartClusterer(_args(part_limit=10))
+        c._init_report(0)
+        groups = {
+            0: list(range(25)),          # 超大簇：拆成 3 块（新标签会用到 0,1,2）
+            1: list(range(100, 105)),    # 保留小簇
+            2: list(range(200, 205)),    # 保留小簇
+        }
+        rng = np.random.RandomState(0)
+        X = normalize(rng.normal(size=(300, 8)))
+        out = c._split_all_oversized(groups, X)
+        all_ids = [i for v in out.values() for i in v]
+        expect = sorted(i for v in groups.values() for i in v)
+        self.assertEqual(sorted(all_ids), expect, '拆分不得丢失或覆盖任何组')
+        for v in out.values():
+            self.assertLessEqual(len(v), 10)
 
     def test_full_paths_preserved(self):
         briefs = _synthetic_briefs(per_theme=6, n_noise=0)

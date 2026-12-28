@@ -267,7 +267,8 @@ class PartClusterer:
         self, groups: Dict[int, List[int]], X: np.ndarray,
     ) -> Dict[int, List[int]]:
         new_groups: Dict[int, List[int]] = {}
-        next_lab = 0
+        # 拆分产生的新标签必须高于所有原有标签，否则会覆盖未处理的保留组（丢论文）
+        next_lab = (max(groups.keys()) + 1) if groups else 0
         for lab in sorted(groups):
             idxs = groups[lab]
             if len(idxs) <= self.part_limit:
