@@ -534,7 +534,11 @@ class TextbookOrchestrator(TextbookMixin):
             logger.warn(f'[6] 正文 {i+1} 校验未通过：\n{cmt}')
             body = self.agent.fix_body(detail, body, cmt, cards_ch)
 
-        paper_text = '\n\n'.join(self.agent.read_paper(c.paper) for c in cards_ch)
+        paper_text = '\n\n'.join(
+            self.agent.read_paper(
+                self._strip_virtual_suffix(c.paper)) 
+            for c in cards_ch
+        )
         audit = self.agent.audit_citations(body, paper_text)
         if audit.unsupported_claims:
             logger.info(f'[6] 引用审计提示无支撑观点：{len(audit.unsupported_claims)} 条')
