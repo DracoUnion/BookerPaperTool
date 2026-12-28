@@ -123,6 +123,16 @@ class PartClus(_Base):
 
 class ChapterClus(PartClus): pass
 
+
+class PartNameItem(_Base):
+    """本地聚类分部的可选 LLM 短名称（仅命名，不改变分组）。"""
+    no: int = Field(..., description='分部序号')
+    title: str = Field(..., description='分部短名称（15 字以内）')
+
+
+class PartNamesResult(_Base):
+    names: List[PartNameItem] = Field(default_factory=list, description='各分部的短名称列表')
+
 # ============================================================
 # 三、全书大纲（章 - 知识点）
 # ============================================================

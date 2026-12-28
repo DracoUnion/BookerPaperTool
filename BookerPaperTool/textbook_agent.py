@@ -8,6 +8,7 @@ import yaml
 import json
 import json_repair
 import shutil
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from os import path
 import os
@@ -343,7 +344,16 @@ class TextbookAgent(ToolsMixin):
     # ============================================================
 
     def cluster_papers(self, paper_briefs: Dict[str, str]) -> List[PartClus]:
-        """根据论文简报将论文聚类为若干分部（PartClus）。"""
+        """根据论文简报将论文聚类为若干分部（PartClus）。
+
+        .. deprecated:: TB-PART-CLUSTER-001
+            Part 划分已改为本地聚类算法（textbook_part_cluster.PartClusterer），
+            主流程不再调用本方法；仅为外部导入兼容而保留，勿在新代码中使用。
+        """
+        warnings.warn(
+            'TextbookAgent.cluster_papers 已废弃：part 划分改用本地算法 PartClusterer',
+            DeprecationWarning, stacklevel=2,
+        )
         cache_fname = path.join(
             self.asset_dir,
             'part_' + gen_objs_md5(paper_briefs) + '.yaml'
@@ -385,7 +395,16 @@ class TextbookAgent(ToolsMixin):
         parts: List[PartClus],
         problem: str
     ) -> List[PartClus]:
-        """根据问题描述（problem）修正已生成的论文聚类结果。"""
+        """根据问题描述（problem）修正已生成的论文聚类结果。
+
+        .. deprecated:: TB-PART-CLUSTER-001
+            本地聚类自带零遗漏校验，不存在“LLM 修复分组”路径；
+            主流程不再调用本方法，仅为外部导入兼容而保留。
+        """
+        warnings.warn(
+            'TextbookAgent.fix_cluster 已废弃：part 划分改用本地算法 PartClusterer',
+            DeprecationWarning, stacklevel=2,
+        )
         cache_fname = path.join(
             self.asset_dir,
             'part_fix_' + gen_objs_md5(parts, paper_briefs, problem) + '.yaml'
@@ -399,6 +418,34 @@ class TextbookAgent(ToolsMixin):
             problem=problem,
         )
         return self._json(List[PartClus], prompt, self.model, self.args)
+
+    def name_parts(
+        self,
+        parts: List[PartClus],
+        representatives: Optional[List[List[str]]] = None,
+    ) -> List[PartClus]:
+        """用 LLM 为各分部生成短名称（P1，仅 --part-name-llm 开启时调用）。
+
+        只填 title 字段，**不改变 papers 分组**；representatives 为每个部分
+        的代表标题/关键词（由 PartClusterer 提供）。LLM 未覆盖或解析失败的分部
+        保持规则名称；调用异常由调用方捕获并回退。
+        """
+        reps = representatives or [[] for _ in parts]
+        lines = []
+        for pt, rep in zip(parts, reps):
+            lines.append(f'部分 {pt.no}：{"；".join(rep) if rep else "（无代表材料）"}')
+        prompt = render_prompt(
+            PART_NAME_PMT,
+            limit=str(len(parts)),
+            parts='\n'.join(lines),
+        )
+        r = self._json(PartNamesResult, prompt, self.model, self.args)
+        by_no = {item.no: item.title for item in r.names if item.title}
+        for pt in parts:
+            title = by_no.get(pt.no)
+            if title:
+                pt.title = str(title).strip()[:60]
+        return parts
 
     def cluster_papers_chs(self, paper_briefs: Dict[str, str]) -> List[ChapterClus]:
         """根据论文简报将论文聚类为若干章（ChapterClus）。"""

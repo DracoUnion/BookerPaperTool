@@ -28,10 +28,16 @@ from .openai import logger as oai_logger
 from .textbook_agent import TextbookAgent, VERIFY_CHUNK_SIZE
 from .textbook_models import *
 from .textbook_pmt import *
+from .textbook_part_cluster import (
+    PART_CLUSTER_VERSION,
+    PartClusterError,
+    PartClusterer,
+)
 from .util import (
     extname,
     ext_code_block,
     ext_cont_block,
+    md5,
     render_prompt,
     read_yaml_model,
     write_yaml_model,
@@ -52,9 +58,14 @@ class TextbookMixin:
     """编排器通用校验与持久化辅助。"""
 
     @staticmethod
-    def _parts_check_problem(parts: List[PartClus], paper_fnames: List[str]) -> str:
+    def _parts_check_problem(
+        parts: List[PartClus],
+        paper_fnames: List[str],
+        part_limit: Optional[int] = None,
+    ) -> str:
         paper_ids = set(paper_fnames)
-        clustered = {p for pt in parts for p in pt.papers}
+        all_ids = [p for pt in parts for p in pt.papers]
+        clustered = set(all_ids)
         missing = sorted(paper_ids - clustered)
         unknown = sorted(clustered - paper_ids)
         prob = ''
@@ -62,6 +73,22 @@ class TextbookMixin:
             prob += '以下论文未出现在任何分部中：\n' + '\n'.join(missing) + '\n'
         if unknown:
             prob += '以下论文不存在：\n' + '\n'.join(unknown) + '\n'
+        # 重复检测：同一论文只应归属一个分部
+        seen: Dict[str, int] = {}
+        for p in all_ids:
+            seen[p] = seen.get(p, 0) + 1
+        dups = sorted(p for p, n in seen.items() if n > 1)
+        if dups:
+            prob += '以下论文跨分部重复（同一论文只应归属一个分部）：\n' + '\n'.join(dups) + '\n'
+        # 空部分与 part_limit 超限检测
+        for pt in parts:
+            if not pt.papers:
+                prob += f'第 {pt.no} 部分「{pt.title}」为空，需删除或并入相邻部分\n'
+            elif part_limit and len(pt.papers) > part_limit:
+                prob += (
+                    f'第 {pt.no} 部分含 {len(pt.papers)} 篇论文，'
+                    f'超过 part_limit（{part_limit}），需拆分\n'
+                )
         return prob
 
     @staticmethod
@@ -299,22 +326,83 @@ class TextbookOrchestrator(TextbookMixin):
     # ── 3. 论文聚类 ──────────────────────────────────────────
 
     def step_cluster_papers(self, paper_briefs: Dict[str, str]) -> List[PartClus]:
-        logger.info('[3] 论文聚类')
+        """Part 划分：本地聚类算法（TB-PART-CLUSTER-001），零 LLM 调用。
+
+        - 聚类完全由 PartClusterer 完成，不调用 agent.cluster_papers/fix_cluster；
+        - 缓存带算法版本元数据（parts_meta.yaml），旧 LLM 生成的 parts.yaml 自动失效；
+        - 校验失败（遗漏/重复/空部分/超限）抛 PartClusterError，不回退 LLM；
+        - --part-name-llm 开启时仅用 LLM 补名称，不改变分组。
+        """
+        logger.info('[3] 论文聚类（本地算法）')
         cache_fname = path.join(self.asset_dir, 'parts.yaml')
-        parts = read_yaml_model(cache_fname, List[PartClus])
-        if parts:
-            return parts
-        parts = self.agent.cluster_papers(paper_briefs)
+        meta_fname = path.join(self.asset_dir, 'parts_meta.yaml')
+        report_fname = path.join(self.asset_dir, 'part_cluster_report.yaml')
         paper_fnames = list(paper_briefs.keys())
-        for _ in range(self.check):
-            prob = self._parts_check_problem(parts, paper_fnames)
-            if not prob:
-                logger.info('[3] 聚类校验通过')
-                break
-            logger.warn(f'[3] 聚类校验失败：\n{prob}')
-            parts = self.agent.fix_cluster(paper_briefs, parts, prob)
+
+        if self._parts_cache_valid(cache_fname, meta_fname, paper_briefs):
+            parts = read_yaml_model(cache_fname, List[PartClus])
+            if parts:
+                logger.info(f'[3] 命中 parts.yaml 缓存（{len(parts)} 个部分）')
+                return parts
+
+        clusterer = PartClusterer(self.args)
+        parts = clusterer.cluster(paper_briefs)
+        part_limit = clusterer.part_limit
+        prob = self._parts_check_problem(parts, paper_fnames, part_limit)
+        if prob:
+            raise PartClusterError(f'本地聚类结果未通过校验：\n{prob}')
+        if getattr(self.args, 'part_name_llm', False):
+            parts = self._name_parts_safe(clusterer, parts)
+            prob = self._parts_check_problem(parts, paper_fnames, part_limit)
+            if prob:
+                raise PartClusterError(f'命名后分组被改变或校验失败：\n{prob}')
+
         write_yaml_model(cache_fname, parts)
+        write_yaml_model(meta_fname, {
+            'algorithm_version': PART_CLUSTER_VERSION,
+            'paper_ids_md5': md5('\n'.join(paper_fnames)),
+            'params': clusterer.params,
+        })
+        write_yaml_model(report_fname, clusterer.report)
+        logger.info(
+            f'[3] 本地聚类完成：{len(parts)} 个部分覆盖 {len(paper_fnames)} 篇论文，'
+            f'报告见 {report_fname}'
+        )
         return parts
+
+    def _name_parts_safe(
+        self, clusterer: PartClusterer, parts: List[PartClus],
+    ) -> List[PartClus]:
+        """可选 LLM 命名：失败或改变分组时回退规则名称（papers 必须原样）。"""
+        try:
+            named = self.agent.name_parts(parts, clusterer.representatives)
+            if [p.papers for p in named] != [p.papers for p in parts]:
+                logger.warning('[3] LLM 命名试图改变分组，已回退规则名称')
+                return parts
+            return named
+        except Exception as ex:
+            logger.warning(f'[3] LLM 命名失败，保留规则名称：{ex}')
+            return parts
+
+    def _parts_cache_valid(
+        self, cache_fname: str, meta_fname: str, paper_briefs: Dict[str, str],
+    ) -> bool:
+        """parts.yaml 缓存有效性：meta 存在、版本匹配、论文集合与参数一致。
+
+        meta 缺失（旧 LLM 流程产物）、版本不匹配或哈希不匹配时一律失效重聚。
+        """
+        if not path.isfile(cache_fname):
+            return False
+        meta = read_yaml_model(meta_fname, None)
+        if not isinstance(meta, dict):
+            return False
+        if meta.get('algorithm_version') != PART_CLUSTER_VERSION:
+            return False
+        if meta.get('paper_ids_md5') != md5('\n'.join(paper_briefs.keys())):
+            return False
+        if meta.get('params') != PartClusterer.collect_params(self.args):
+            return False
+        return True
 
     def step_cluster_papers_chs(self, parts: List[PartClus], paper_briefs: Dict[str, str]) -> List[ChapterClus]:
         logger.info('[3] 论文章节聚类')
@@ -672,4 +760,23 @@ def reg_subparser(subparsers):
                        help='是否执行跨论文 claim 验证与负面知识汇总（关闭则跳过，附录为空）')
     parser.add_argument('--verify-chunk', type=int, default=15,
                        help='claim 验证的分块大小（超过则分块并行 + 跨块对账）')
+    # ── part 本地聚类参数（TB-PART-CLUSTER-001）──
+    parser.add_argument('--part-algo', default='3gram_svd_hdbscan',
+                       help='本地 part 聚类算法（3-gram 哈希 + TF-IDF + SVD + HDBSCAN/聚合聚类）')
+    parser.add_argument('--part-ngram', type=int, default=3, help='字符 n-gram 的 n')
+    parser.add_argument('--part-hash-dim', type=int, default=262144, help='FeatureHasher 哈希维度')
+    parser.add_argument('--part-svd-dim', type=int, default=128, help='TruncatedSVD 降维维度')
+    parser.add_argument('--part-min-cluster-size', type=int, default=5, help='HDBSCAN 最小簇规模')
+    parser.add_argument('--part-min-samples', type=int, default=3, help='HDBSCAN min_samples')
+    parser.add_argument('--part-noise-threshold', type=float, default=0.35,
+                       help='噪声点并入最近簇的 cosine 相似度阈值')
+    parser.add_argument('--part-retries', type=int, default=2, help='全噪声时的降参重试次数')
+    parser.add_argument('--part-max-split-depth', type=int, default=4, help='超大簇递归拆分深度上限')
+    parser.add_argument('--part-seed', type=int, default=42, help='随机种子（保证可复现）')
+    parser.add_argument('--part-secondary-min', type=int, default=3,
+                       help='噪声二次聚类形成新 part 的最小簇规模')
+    parser.add_argument('--part-title-max-chars', type=int, default=300,
+                       help='从简报提取标题的最大字符数')
+    parser.add_argument('--part-name-llm', action='store_true',
+                       help='可选：用 LLM 为各 part 生成短名称（仅命名，不参与分组；默认关闭）')
     parser.set_defaults(func=textbook)

@@ -8,3 +8,6 @@ pymupdf
 pillow
 pyturndown
 ctx-compact
+scikit-learn
+numpy
+# hdbscan  # 可选：textbook part 聚类的 HDBSCAN 后端，未装时回退 AgglomerativeClustering
