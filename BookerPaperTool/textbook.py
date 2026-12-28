@@ -434,7 +434,7 @@ class TextbookOrchestrator(TextbookMixin):
     @staticmethod
     def _cards_in_part(part: PartClus, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            path.basename(p) for p in part.papers
+            path.basename(__class__.strip_vsuff(p)) for p in part.papers
         }
         return [
             c for c in cards
