@@ -152,7 +152,7 @@ class TextbookMixin:
         self.hdls = []
 
     @staticmethod
-    def _strip_virtual_suffix(name: str) -> str:
+    def strip_vsuff(name: str) -> str:
         """去掉虚拟文件名的 #chunk_idx 后缀，还原原始素材名。"""
         return name.rsplit('#', 1)[0] if '#' in name else name
 
@@ -291,7 +291,10 @@ class TextbookOrchestrator(TextbookMixin):
         concepts: List[PaperConcepts],
         chunk_size: int,
     ) -> Tuple[int, List[PaperConcepts], List[NegativeKnowledge], List[Dict[str, Any]]]:
-        cards_pt = [c for c in concepts if path.basename(TextbookMixin._strip_virtual_suffix(c.paper)) in set(part.papers)]
+        cards_pt = [
+            c for c in concepts 
+            if path.basename(self.strip_vsuff(c.paper)) in set(part.papers)
+        ]
         logger.info(f'[3.5] 验证 part {part.no}（{len(cards_pt)} 张卡片，块大小 {chunk_size}）')
         verified, negs, unres = self.agent.verify_claims(cards_pt, chunk_size=chunk_size)
         return i, verified, negs, unres
@@ -377,7 +380,7 @@ class TextbookOrchestrator(TextbookMixin):
         ch_fnames_set = set(ch_fnames)
         ch_cards = [
             c for c in concept_cards
-            if path.basename(TextbookMixin._strip_virtual_suffix(c.paper)) in ch_fnames_set
+            if path.basename(self.strip_vsuff(c.paper)) in ch_fnames_set
         ]
         outline = self.agent.gen_ch_outline(ch_fnames, ch_cards)
         for _ in range(self.check):
@@ -435,22 +438,28 @@ class TextbookOrchestrator(TextbookMixin):
         return details
 
     @staticmethod
-    def _cards_ch_outline(outline: OutlineChapter, cards: List[PaperConcepts]) -> List[PaperConcepts]:
+    def _cards_in_outline(outline: OutlineChapter, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            path.basename(TextbookMixin._strip_virtual_suffix(s.paper))
+            path.basename(__class__.strip_vsuff(s.paper))
             for n in outline.nodes
             for s in n.src
         }
-        return [c for c in cards if path.basename(TextbookMixin._strip_virtual_suffix(c.paper)) in papers]
+        return [
+            c for c in cards 
+            if path.basename(__class__.strip_vsuff(c.paper)) in papers
+        ]
 
     @staticmethod
-    def _cards_ch_detail(detail: ChapterDetail, cards: List[PaperConcepts]) -> List[PaperConcepts]:
+    def _cards_in_detail(detail: ChapterDetail, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            path.basename(TextbookMixin._strip_virtual_suffix(s.paper))
+            path.basename(__class__.strip_vsuff(s.paper))
             for u in detail.units
             for s in u.sources
         }
-        return [c for c in cards if path.basename(TextbookMixin._strip_virtual_suffix(c.paper)) in papers]
+        return [
+            c for c in cards 
+            if path.basename(__class__.strip_vsuff(c.paper)) in papers
+        ]
 
     def _tr_gen_detail(self, i: int, outline: List[OutlineChapter], concept_cards: List[PaperConcepts]) -> Tuple[int, ChapterDetail]:
         logger.info(f'[5] 编写第{i+1}章细纲')
@@ -459,7 +468,7 @@ class TextbookOrchestrator(TextbookMixin):
         if d:
             return i, d
 
-        cards_ch = self._cards_ch_outline(outline[i], concept_cards)
+        cards_ch = self._cards_in_outline(outline[i], concept_cards)
         outline_curr = outline[i]
         outline_prev = None if i == 0 else outline[i - 1]
         outline_next = None if i == len(outline) - 1 else outline[i + 1]
@@ -512,7 +521,7 @@ class TextbookOrchestrator(TextbookMixin):
             cmt2 = self.agent.check_consistency(bodies[i-1], bodies[i])
             if cmt2.strip():
                 logger.info(f'[6] 跨章一致性提示（第{i+1}章）：\n{cmt2}')
-                cards_ch = self._cards_ch_detail(details[i], concept_cards)
+                cards_ch = self._cards_in_detail(details[i], concept_cards)
                 bodies[i] = self.agent.fix_body(details[i], bodies[i], cmt2, cards_ch)
                 write_text(path.join(self.pj_dir, f'chapter_{i+1:03d}.md'), bodies[i])
         return bodies
@@ -523,7 +532,7 @@ class TextbookOrchestrator(TextbookMixin):
         body = read_text(cache_fname)
         if body: return i, body
 
-        cards_ch = self._cards_ch_detail(detail, concept_cards)
+        cards_ch = self._cards_in_detail(detail, concept_cards)
         body = self.agent.gen_body(i, outline, detail, cards_ch)
 
         for _ in range(self.check):
@@ -536,7 +545,7 @@ class TextbookOrchestrator(TextbookMixin):
 
         paper_text = '\n\n'.join(
             self.agent.read_paper(
-                self._strip_virtual_suffix(c.paper)) 
+                self.strip_vsuff(c.paper)) 
             for c in cards_ch
         )
         audit = self.agent.audit_citations(body, paper_text)
