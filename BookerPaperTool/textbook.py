@@ -434,35 +434,35 @@ class TextbookOrchestrator(TextbookMixin):
     @staticmethod
     def _cards_in_part(part: PartClus, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            __class__.strip_vsuff(p) for p in part.papers
+            p for p in part.papers
         }
         return [
             c for c in cards
-            if __class__.strip_vsuff(c.paper) in papers
+            if c.paper in papers
         ]
 
     @staticmethod
     def _cards_in_outline(outline: OutlineChapter, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            __class__.strip_vsuff(s.paper)
+            s.paper
             for n in outline.nodes
             for s in n.src
         }
         return [
             c for c in cards 
-            if __class__.strip_vsuff(c.paper) in papers
+            if c.paper in papers
         ]
 
     @staticmethod
     def _cards_in_detail(detail: ChapterDetail, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            __class__.strip_vsuff(s.paper)
+            s.paper
             for u in detail.units
             for s in u.sources
         }
         return [
             c for c in cards 
-            if __class__.strip_vsuff(c.paper) in papers
+            if c.paper in papers
         ]
 
     def _tr_gen_detail(self, i: int, outline: List[OutlineChapter], concept_cards: List[PaperConcepts]) -> Tuple[int, ChapterDetail]:
@@ -547,15 +547,7 @@ class TextbookOrchestrator(TextbookMixin):
             logger.warn(f'[6] 正文 {i+1} 校验未通过：\n{cmt}')
             body = self.agent.fix_body(detail, body, cmt, cards_ch)
 
-        paper_fnames = {
-            self.strip_vsuff(c.paper)
-            for c in cards_ch
-        }
-        paper_text = '\n\n'.join(
-            self.agent.read_paper(p) 
-            for p in paper_fnames
-        )
-        audit = self.agent.audit_citations(body, paper_text)
+        audit = self.agent.audit_citations(body, cards_ch)
         if audit.unsupported_claims:
             logger.info(f'[6] 引用审计提示无支撑观点：{len(audit.unsupported_claims)} 条')
 

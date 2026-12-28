@@ -679,15 +679,19 @@ class TextbookAgent(ToolsMixin):
         write_text(cache_fname, r)
         return r
 
-    def audit_citations(self, chapter: str, paper: str) -> CitationAudit:
+    def audit_citations(self, chapter: str, cards: List[ConceptCard]) -> CitationAudit:
         """审计章节中的引用情况，返回引用统计、无支撑观点与缺失概念。"""
         cache_fname = path.join(
             self.asset_dir,
-            'audit_' + gen_objs_md5(chapter, paper) + '.yaml',
+            'audit_' + gen_objs_md5(chapter, cards) + '.yaml',
         )
         r = read_yaml_model(cache_fname, CitationAudit)
         if r: return r
-        prompt = render_prompt(CITATION_AUDIT_PMT, book=chapter, paper=paper)
+        prompt = render_prompt(
+            CITATION_AUDIT_PMT, 
+            book=chapter, 
+            paper=json_dump_model(cards),
+        )
         r = self._json(CitationAudit, prompt, self.model, self.args)
         write_yaml_model(cache_fname, r)
         return r
