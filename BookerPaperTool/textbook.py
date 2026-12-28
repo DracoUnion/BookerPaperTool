@@ -375,20 +375,15 @@ class TextbookOrchestrator(TextbookMixin):
         outline = read_yaml_model(cache_fname, OutlineChapter)
         if outline:
             return idx, outline
-        ch_fnames = ch.papers
-        ch_fnames_set = set(ch_fnames)
-        ch_cards = [
-            c for c in concept_cards
-            if path.basename(self.strip_vsuff(c.paper)) in ch_fnames_set
-        ]
-        outline = self.agent.gen_ch_outline(ch_fnames, ch_cards)
+        ch_cards = self._cards_in_part(ch, concept_cards)
+        outline = self.agent.gen_ch_outline(ch.papers, ch_cards)
         for _ in range(self.check):
             prob = self._outline_check_problem(outline, ch_cards)
             if not prob:
                 logger.info('[4] 大纲校验通过')
                 break
             logger.warn(f'[4] 大纲校验失败：\n{prob}')
-            outline = self.agent.fix_ch_outline(outline, ch_fnames, ch_cards, prob)
+            outline = self.agent.fix_ch_outline(outline, ch.papers, ch_cards, prob)
         write_yaml_model(cache_fname, outline)
         return idx, outline
 
