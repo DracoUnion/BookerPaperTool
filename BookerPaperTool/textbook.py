@@ -434,35 +434,35 @@ class TextbookOrchestrator(TextbookMixin):
     @staticmethod
     def _cards_in_part(part: PartClus, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            path.basename(__class__.strip_vsuff(p)) for p in part.papers
+            __class__.strip_vsuff(p) for p in part.papers
         }
         return [
             c for c in cards
-            if path.basename(__class__.strip_vsuff(c.paper)) in papers
+            if __class__.strip_vsuff(c.paper) in papers
         ]
 
     @staticmethod
     def _cards_in_outline(outline: OutlineChapter, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            path.basename(__class__.strip_vsuff(s.paper))
+            __class__.strip_vsuff(s.paper)
             for n in outline.nodes
             for s in n.src
         }
         return [
             c for c in cards 
-            if path.basename(__class__.strip_vsuff(c.paper)) in papers
+            if __class__.strip_vsuff(c.paper) in papers
         ]
 
     @staticmethod
     def _cards_in_detail(detail: ChapterDetail, cards: List[PaperConcepts]) -> List[PaperConcepts]:
         papers = {
-            path.basename(__class__.strip_vsuff(s.paper))
+            __class__.strip_vsuff(s.paper)
             for u in detail.units
             for s in u.sources
         }
         return [
             c for c in cards 
-            if path.basename(__class__.strip_vsuff(c.paper)) in papers
+            if __class__.strip_vsuff(c.paper) in papers
         ]
 
     def _tr_gen_detail(self, i: int, outline: List[OutlineChapter], concept_cards: List[PaperConcepts]) -> Tuple[int, ChapterDetail]:
